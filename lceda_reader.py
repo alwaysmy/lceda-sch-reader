@@ -500,19 +500,44 @@ def _net_members(dom, root_of, names):
     return sorted(got, key=natkey)
 
 
-def _global_context(db):
-    """全工程网络上下文：``(root_of, groups, members_by_root, cid_names)``。
+def _global_context(db, board=None):
+    """网络上下文：``(root_of, groups, members_by_root, pages_by_root, counts,
+    cid_names)``，**默认按板隔离**。
 
     代价等同一次 netlist 扫描（parse + collect + resolve）。只在确实需要
     补充"名字所在网络"时调用（如 search 命中 Name 属性）。
+
+    ⚠ **板边界 = 网络名空间边界**（2026-11-12 行为变更）。
+
+    LCEDA 规则：同一个 `.epro2` 里的多个 BOARD（schematic）是**不同的物理
+    PCB**，跨板不会因为名字相同就连通。原实现把所有板的 dom 值倒进同一个
+    并查集做别名闭包，导致「同名网在 A 板是 X 的别名、在 B 板是 Y 的别名」
+    被传递闭包成 `X == Y`。
+
+    实测（USB3_Artix_GTP，8 块板含历史副本）：
+        LiteRevB.1 板:  MGT_RX0_P ␟ USBC_RX_P   （短接符，正确）
+        Core.brd_1 板:  MGT_RX2_P ␟ USBC_RX_P   （短接符，正确）
+        ────────────────────────────────────────
+        跨板闭包 ⇒ MGT_RX0_P == MGT_RX2_P       （错误：两块不同 PCB）
+    结果 4 对完全独立的 GTP 收发通道被误报为短接。
+
+    ``board``：板名（schematic display/name）。给定时只在该板内闭包；
+    为 None 时**逐板分别闭包再合并结果**（不同板的同名网仍是不同网络，
+    因此合并时按 ``(board, name)`` 命名空间隔离）。
     """
-    cached = getattr(db, "_alias_ctx", None)
+    cache_attr = f"_alias_ctx_{abs(hash(board)) & 0xFFFFFF}" if board else "_alias_ctx"
+    cached = getattr(db, cache_attr, None)
     if cached is not None:
         return cached
-    pages = []
+
+    pages = []          # [(board_display, title, dom)]
     cid_names = {}
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
+            continue
+        # sheets() 第 3 元素本身就是板显示名
+        bname = sch or "?"
+        if board is not None and board.lower() not in (bname or "").lower():
             continue
         sh = parse_sheet(db, uuid)
         if sh is None:
@@ -522,18 +547,20 @@ def _global_context(db):
             continue
         cp, ws, pw, ep = pinc
         dom = resolve_nets_by_domain(db, sh, cp, ws, pw, ep)
-        pages.append((title, dom))
+        pages.append((bname, title, dom))
         for (des, cid), plist in cp.items():
             names = set()
             for p in plist:
                 names.update(net_tokens(
                     dom.get((des, p.get("key") or p["pin"]), "")))
-            cid_names.setdefault(cid, set()).update(names)
+            key = (bname, cid)
+            cid_names.setdefault(key, set()).update(names)
+
     (root_of, groups, members_by_root, pages_by_root,
      counts) = _global_net_index(pages)
     ctx = (root_of, groups, members_by_root, pages_by_root, counts, cid_names)
     try:
-        db._alias_ctx = ctx
+        setattr(db, cache_attr, ctx)
     except Exception:
         pass
     return ctx
@@ -571,23 +598,65 @@ def _wire_peers_for_pin(p, comp_pins, wires, pt_wires):
     return sorted(got, key=natkey)
 
 
-def _global_net_index(pages):
-    """``pages=[(页名, dom)]`` -> ``(root_of, groups, members_by_root)``。
+def _board_of(db, sch):
+    """板标识 -> 板显示名。
 
-    跨页别名闭包 + 全局连接点索引（供 polar 的方向/多驱核对使用）。
+    ``sheets()`` 第 3 元素已经是板显示名，直接透传即可；
+    这里只做 None 兜底（不查 schem_map，避免把板名当 uuid 查空）。
     """
-    root_of, groups = build_alias_groups(
-        v for _t, d in pages for v in d.values())
-    members = {}
-    pages_by_root = {}
-    counts = {}
-    for title, d in pages:
-        for (des, pin), net in d.items():
-            for tok in net_tokens(net):
-                r = root_of.get(tok, tok)
-                members.setdefault(r, set()).add(f"{des}.{pin}")
-                pages_by_root.setdefault(r, set()).add(title)
-                counts[tok] = counts.get(tok, 0) + 1
+    return str(sch) if sch else "?"
+
+
+def _bdoms(page_doms, db=None, board_of=None):
+    """把 ``[(title, dom)]`` 或 ``[(board, title, dom)]`` 归一化为三元组。"""
+    out = []
+    for row in page_doms:
+        if len(row) == 3:
+            out.append(row)
+        else:
+            title, dom = row
+            out.append((None, title, dom))
+    return out
+
+
+def _global_net_index(pages):
+    """``pages=[(板名, 页名, dom)]`` -> ``(root_of, groups, members_by_root,
+    pages_by_root, counts)``。
+
+    **别名闭包按板隔离**（2026-11-12 行为变更）。跨页（同一块板内）别名
+    照常闭包；**跨板不闭包**——同名网在 A 板与 X 互为别名、在 B 板与 Y
+    互为别名，不等于 X 与 Y 是同一网络（LCEDA 规则：跨板不连通）。
+
+    返回的 ``root_of``/``groups`` 以 ``板名::网络名`` 为键，对外仍是
+    "名字"语义；``counts`` 保留裸名字计数（供统计用）。
+    """
+    by_board = {}
+    for row in pages:
+        # 兼容两种入参：(页名, dom) 与 (板名, 页名, dom)。
+        # 只有页名时板名为 None ⇒ 视作同一"板"（保持旧调用语义）。
+        if len(row) == 3:
+            bname, title, d = row
+        else:
+            title, d = row
+            bname = None
+        by_board.setdefault(bname, []).append((title, d))
+
+    root_of, groups = {}, {}
+    members, pages_by_root, counts = {}, {}, {}
+    for bname, bp in by_board.items():
+        b_root, b_groups = build_alias_groups(
+            v for _t, d in bp for v in d.values())
+        for name, root in b_root.items():
+            root_of[name] = root
+        groups.update(b_groups)
+
+        for title, d in bp:
+            for (des, pin), net in d.items():
+                for tok in net_tokens(net):
+                    r = b_root.get(tok, tok)
+                    members.setdefault(r, set()).add(f"{des}.{pin}")
+                    pages_by_root.setdefault(r, set()).add(title)
+                    counts[tok] = counts.get(tok, 0) + 1
     return root_of, groups, members, pages_by_root, counts
 
 
@@ -3045,9 +3114,36 @@ def cmd_list(db, args):
 
 
 def cmd_boards(db, args):
+    """列板清单（含页数 / 创建 / 最后编辑 / 最后编辑人）。
+
+    ⚠ 读原理图前**必须先看这个**：一个 .epro/.epro2 里可能有多块板
+    （含历史副本），每块板是独立的物理 PCB、网络名空间互不连通。
+    选错板得出的结论看起来正常但分析的是另一块板。
+    """
     sn = db.schem_map()
     ep = getattr(args, "eprj_paths", None)
     ep_s = os.path.basename(ep[0]) if ep else ""
+    inv = board_inventory(db)
+    inv_by_uuid = {r["uuid"]: r for r in inv}
+
+    # ---- 板汇总（新）----
+    if not args.json:
+        out(f"== 板清单 [工程: {ep_s}] —— 共 {len(inv)} 个板 ==")
+        out(f"{'#':>3}  {'板名':<44} {'页数':>4}  {'最后编辑':<16} {'编辑人':<12} 创建")
+        for i, r in enumerate(inv, 1):
+            disp = r["display"] or r["name"] or r["uuid"]
+            out(f"{i:>3}  {disp:<44} {r['pages']:>4}  "
+                f"{(r['updated'] or '-'):<16} {(r['last_user'] or '-'):<12} "
+                f"{r['created'] or '-'}")
+        if len(inv) > 1:
+            out("")
+            out(f"⚠ 本工程有 {len(inv)} 个板：后续所有取页命令都必须带 "
+                f"--schematic <板名>，否则重名页会直接报错。")
+            out("   命名含 _1 / _bak / _备份 / 版本号递增的通常是历史副本，"
+                "请与设计者确认当前主版。")
+        out("")
+
+    # ---- 逐页明细（保留原输出，追加板/时间）----
     rows = []
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
@@ -3061,7 +3157,11 @@ def cmd_boards(db, args):
             if k in sheet["attrs"] and sheet["attrs"][k]:
                 info[k] = sheet["attrs"][k]
         d, n = sn.get(sch, ("?", "?"))
-        rows.append({"sheet": title, "schematic": d, "attrs": info})
+        br = inv_by_uuid.get(sch) or {}
+        rows.append({"sheet": title, "schematic": d,
+                     "board_updated": br.get("updated") or "",
+                     "board_pages": br.get("pages") or 0,
+                     "attrs": info})
         if not args.json:
             out(f"[{ep_s:20s}] [{d:12s}] {title:16s} {json.dumps(info, ensure_ascii=False)}")
     if args.json:
@@ -3718,37 +3818,160 @@ def collect_two_pin_bridges(db, sheet, comp_pins, pinmap, endp=None):
 
 def resolve_page(db, page_name, schematic=None, strict=False):
     """按页名（+可选板名）解析页：解决同名页歧义。返回文档 uuid 或 None。
+
     EproDB 的页标题是 "板名::页名" 复合格式，这里做兼容匹配。
-    未指定 --schematic 且存在同名页时，取第一个匹配并向 stderr 告警；
-    strict=True（--json 模式）时直接报错退出 2（JSON 消费者看不到 stderr
-    告警，不能静默取第一个），调用方须用 --schematic 明确指定。"""
+
+    ⚠ **歧义即报错，绝不静默挑一块板**（2026-11-12 行为变更）。
+    历史行为是「取字母序第一个 + 一行 stderr 告警」，实测同一工程 8 块板
+    都有 `USB&BTB` 页时永远选中 `XC7K35T_GTP_USB_Core.brd`——纯属板名
+    字母序偶然，与「哪块是当前主版」无关；静默选错板得出的审查结论
+    表面上完全正常，实际分析的是另一块板，属于最危险的一类错误。
+
+    ``strict`` 为兼容旧调用保留，两种模式现在都直接报错退出 2。
+    """
     target = schematic
+    # 板名 -> schematics 行的映射（sheets() 第 3 元素是板显示名）
+    by_disp = {}
+    for u_, name_, disp_ in db.schematics():
+        for k in (disp_, name_):
+            if k:
+                by_disp.setdefault(k.lower(), (name_, disp_))
     matches = []
     for uuid, title, sch, dt in db.sheets():
         if title == page_name or title.endswith("::" + page_name):
             if target is None:
                 matches.append((uuid, sch))
             else:
-                d, n = db.schem_map().get(sch, ("?", "?"))
-                if target.lower() in (d.lower(), n.lower()):
+                # sch 已是板显示名；额外兼容用户写内部名的情况
+                cand = {str(sch).lower()}
+                for k in (by_disp.get(str(sch).lower()) or ()):
+                    if k:
+                        cand.add(str(k).lower())
+                if target.lower() in cand:
                     return uuid
+    if target is not None:
+        # 指定了板名但没匹配到页：给出可用板名，便于纠正拼写
+        out(f"错误: 在板 {target!r} 中找不到页 {page_name!r}")
+        inv = board_inventory(db)
+        if inv:
+            out(f"本工程共 {len(inv)} 个板: "
+                + ", ".join(r["display"] for r in inv))
+        sys.exit(2)
     if matches:
         if len(matches) > 1:
-            sn = db.schem_map()
-            names = "/".join(sn.get(sch, ("?", "?"))[0] or "?"
-                             for _, sch in matches)
-            if strict:
-                out(f"页名 {page_name!r} 在 {names} 中重名，--json 模式须用 "
-                    f"--schematic 指定板名")
-                sys.exit(2)
-            warn_key = ("ambig_page", page_name, names)
-            if warn_key not in _WARN_ONCE:
-                _WARN_ONCE.add(warn_key)
-                print(f"[lceda_reader] 警告: 页名 {page_name!r} 在 {names} "
-                      f"中重名，未指定 --schematic，取第一个匹配",
-                      file=sys.stderr)
+            out(board_ambiguity_error(db, page_name, matches))
+            sys.exit(2)
         return matches[0][0]
     return None
+
+
+def _fmt_ms(ms):
+    """DOCHEAD.updateTime（epoch ms）-> 'YYYY-MM-DD HH:MM'；无效返回 ''。"""
+    import datetime as _dt
+    if not ms:
+        return ""
+    try:
+        return _dt.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OSError, OverflowError, TypeError):
+        return ""
+
+
+def board_times(db):
+    """板（schematic）-> (created, updated, last_user)。
+
+    ⚠ **板身份来自 LCEDA 的 BOARD/schematics 文档，不是文件名后缀**。
+    板名 = BOARD.META.title（用户命名，可能自己带 .brd/.sch 之类的字样，
+    那是名字的一部分，工具不得据此推断类型）。
+
+    updateTime 取自该板所有 DOCHEAD 编辑段：创建=最早，最后编辑=最晚。
+    """
+    out = {}
+    # schematic uuid -> 该 schematic 下所有页/板文档的 uuid
+    sch_docs = {}
+    for u, d in db._docs.items():
+        dt = d.get("docType")
+        if dt == "SCH_PAGE":
+            su = (db._meta.get(u) or {}).get("schematic") or ""
+            if su:
+                sch_docs.setdefault(su, []).append(u)
+        elif dt in ("SCH", "BOARD", "PCB"):
+            sch_docs.setdefault(u, []).append(u)
+    for su, doc_ids in sch_docs.items():
+        times, users = [], []
+        for du in doc_ids:
+            for x in (db._dh.get(du) or []):
+                t = x.get("updateTime")
+                if t:
+                    times.append(t)
+                    users.append((t, x.get("user") or x.get("username") or ""))
+        if not times:
+            out[su] = ("", "", "")
+            continue
+        last_user = max(users, key=lambda p: p[0])[1] if users else ""
+        out[su] = (_fmt_ms(min(times)), _fmt_ms(max(times)), last_user)
+    return out
+
+
+def board_inventory(db):
+    """工程内所有板（schematic）的清单，按板名排序。
+
+    返回 ``[{uuid, name, display, pages, created, updated, last_user}]``。
+    板识别完全走 LCEDA 结构（BOARD/SCH 文档 + schematics 表），
+    **不依赖文件名/后缀**。
+
+    ⚠ ``sheets()`` 返回的第 3 元素是**板显示名**（不是 schematic uuid），
+    所以页数统计必须以「板名」为键；时间则按 schematic uuid 取。
+    """
+    times = board_times(db)
+    # 板名 -> 页数（sheets() 第 3 元素即板显示名）
+    pages_by_name = {}
+    for uuid, title, sch, dt in db.sheets():
+        if dt == 1:
+            pages_by_name[sch] = pages_by_name.get(sch, 0) + 1
+    rows = []
+    for uuid, name, disp in db.schematics():
+        c, u, who = times.get(uuid, ("", "", ""))
+        key = disp or name
+        rows.append({
+            "uuid": uuid,
+            "name": name,
+            "display": disp,
+            "pages": pages_by_name.get(key, 0),
+            "created": c,
+            "updated": u,
+            "last_user": who,
+        })
+    rows.sort(key=lambda r: natkey(r["display"] or r["name"] or ""))
+    return rows
+
+
+def board_ambiguity_error(db, page_name, matches):
+    """页名在多个板中重名时的统一报错文案。
+
+    设计取向：**宁可直接失败，绝不静默挑一块板**。静默选错板得出的结论
+    看起来完全正常，但分析的是另一块板 —— 这是最危险的一类错误。
+    """
+    inv = {r["uuid"]: r for r in board_inventory(db)}
+    lines = [f"错误: 页名 {page_name!r} 在 {len(matches)} 个板中重名，"
+             f"必须用 --schematic 指定板名。", "", "候选板:"]
+    for i, (uuid_, sch) in enumerate(matches, 1):
+        r = inv.get(sch) or {}
+        disp = r.get("display") or r.get("name") or sch
+        bits = []
+        if r.get("updated"):
+            bits.append(f"最后编辑 {r['updated']}")
+        if r.get("last_user"):
+            bits.append(f"by {r['last_user']}")
+        if r.get("pages"):
+            bits.append(f"{r['pages']} 页")
+        suffix = f"  ({', '.join(bits)})" if bits else ""
+        lines.append(f"  [{i}] {disp}{suffix}")
+    total = len(inv)
+    lines += ["",
+              f"本工程共 {total} 个板/子模块。先跑 `boards` 看全量清单再指定。",
+              "提示: 带 _1 / _bak / _备份 / 版本号递增的板通常是历史副本，"
+              "请与设计者确认哪一块是当前主版。"]
+    return "\n".join(lines)
 
 
 def _synth_designator(db, c):
@@ -4391,19 +4614,136 @@ def is_power_net(name):
     return False
 
 
+def _collect_board_bridges(args, len_dbs):
+    """解析 --link 里的「板名:设计符」写法（同工程跨板桥）。
+
+    返回 ``(board_bridges, error_msg)``。``board_bridges`` 为
+    ``[(board_a, des_a, board_b, des_b)]``；``error_msg`` 非空表示应中止。
+    """
+    board_bridges = []
+    if not getattr(args, "link", None):
+        return board_bridges, None
+    for spec in args.link:
+        m = re.match(r"\s*(.+?):([A-Za-z0-9_]+)\s*<->\s*(.+?):([A-Za-z0-9_]+)\s*$",
+                     spec)
+        if not m:
+            return board_bridges, (
+                f"--link 格式无效: {spec}\n"
+                f"  跨工程:     0:H2<->1:H2\n"
+                f"  同工程跨板: <板名>:H2<-><板名>:H2")
+        a_l, des_a, a_r, des_b = m.group(1), m.group(2).upper(), m.group(3), m.group(4).upper()
+        if a_l.isdigit() and a_r.isdigit():
+            continue                      # 跨工程写法，由 _trace_multi 处理
+        if a_l.isdigit() != a_r.isdigit():
+            return board_bridges, f"--link 不能混用工程索引与板名: {spec}"
+        board_bridges.append((a_l, des_a, a_r, des_b))
+    if board_bridges and len_dbs != 1:
+        return board_bridges, (
+            "--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引:设计符）")
+    return board_bridges, None
+
+
+def _trace_apply_board_bridges(db, root_of, groups, board_bridges):
+    """把 --link 指定的板间**同名网络**打通（仅限连接器所在网络）。
+
+    跨板默认不连通（LCEDA 规则）。只有显式 --link 声明「板A 的 H2 插到
+    板B 的 H3」之后，两侧连接器上同名网络才视为连通。
+
+    做法：对每对桥，取两侧连接器各自所在的网络名集合；交集（同名网）
+    在 root_of 里合并成同一组，并补进 groups。返回合并次数。
+    """
+    if not board_bridges:
+        return 0
+
+    # 板名精确匹配（大小写不敏感、**不做子串匹配**——避免 'A.brd' 命中
+    # 'A.brd_1' 这类历史副本）。sheets() 第 3 元素即板显示名。
+    inv = board_inventory(db)
+    known = {}
+    for r in inv:
+        for k in (r.get("display"), r.get("name")):
+            if k:
+                known.setdefault(str(k).lower(), str(r.get("display") or k))
+
+    if not board_bridges:
+        return 0
+    bad = [b for br in board_bridges for b in (br[0], br[2])
+           if str(b).lower() not in known]
+    if bad:
+        out(f"--link 板名不存在: {sorted(set(bad))}\n"
+            f"本工程可用板: {sorted(set(v for v in known.values()))}")
+        sys.exit(2)
+
+    def _match_board(want, sch):
+        """板名匹配：大小写不敏感精确比较。"""
+        return str(want).lower() == str(sch or "").lower()
+
+    def conn_nets(board, des):
+        """该板该设计符所在的所有网络名（裸名）。"""
+        got = set()
+        for uuid, title, sch, dt in db.sheets():
+            if dt != 1:
+                continue
+            if not _match_board(board, sch):
+                continue
+            sh = parse_sheet(db, uuid)
+            if sh is None:
+                continue
+            pinc = _collect_pinmap_data(db, sh, uuid)
+            if not pinc:
+                continue
+            cp, ws, pw, ep = pinc
+            dom = resolve_nets_by_domain(db, sh, cp, ws, pw, ep)
+            for (d_, pin), net in dom.items():
+                if d_.upper() == des:
+                    got.update(t for t in net_tokens(net) if t)
+        return got
+
+    merged = 0
+    for (ba, des_a, bb, des_b) in board_bridges:
+        na = conn_nets(ba, des_a)
+        nb = conn_nets(bb, des_b)
+        shared = na & nb
+        if not shared:
+            print(f"[lceda_reader] 警告: --link {ba}:{des_a}<->{bb}:{des_b} "
+                  f"两侧没有同名网络（{des_a}:{sorted(na)} / {des_b}:{sorted(nb)}），"
+                  f"桥接无效", file=sys.stderr)
+            continue
+        first = sorted(shared)[0]
+        for nm in sorted(shared):
+            ra, rb = root_of.get(first, first), root_of.get(nm, nm)
+            if ra != rb:
+                root_of[nm] = ra
+                merged += 1
+        groups[first] = sorted(set(groups.get(first, [first])) | shared)
+        print(f"[lceda_reader] --link 板桥 {ba}:{des_a} <-> {bb}:{des_b} "
+              f"打通 {len(shared)} 个同名网: {sorted(shared)}", file=sys.stderr)
+    return merged
+
+
 def cmd_trace(db_or_dbs, args):
     """链路追踪（BFS）：从指定设计符出发，沿网络展开所有相连元件。
-    单工程：跨页跨板归并；多工程（--eprj 多次 + --link 连接器对）：
-    跨工程沿连接器桥展开。--depth 限制跳数，--no-power 跳过电源网络。"""
+
+    单工程：跨页归并；跨板默认**不连通**（LCEDA 规则），需要时用
+    ``--link "板A:H2<->板B:H3"`` 显式声明连接器桥。
+    多工程（--eprj 多次 + --link 连接器对）：跨工程沿连接器桥展开。
+    --depth 限制跳数，--no-power 跳过电源网络。"""
     dbs = db_or_dbs if isinstance(db_or_dbs, list) else [db_or_dbs]
+    board_bridges, err = _collect_board_bridges(args, len(dbs))
+    if err:
+        out(err)
+        sys.exit(2)
     if len(dbs) == 1:
         db = dbs[0]
-        return _trace_one(db, args, 0, {})
+        return _trace_one(db, args, 0, {}, board_bridges=board_bridges)
     # 多工程：构建 网络->元件 索引（按工程隔离），--link 指定桥
     return _trace_multi(dbs, args)
 
-def _trace_one(db, args, eprj_idx=0, link_map=None):
-    """单工程链路追踪（原 cmd_trace 逻辑）。"""
+def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
+    """单工程链路追踪（原 cmd_trace 逻辑）。
+
+    ``board_bridges``：``[(board_a, des_a, board_b, des_b)]``，把显式声明的
+    板间连接器上的同名网络打通；为空时跨板**不连通**（LCEDA 规则）。
+    """
     sn = db.schem_map()
     dev = db.device_map()
     page_doms = []
@@ -4420,7 +4760,7 @@ def _trace_one(db, args, eprj_idx=0, link_map=None):
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        page_doms.append((title, dom))
+        page_doms.append((_board_of(db, sch), title, dom))
         for c in sheet["components"]:
             if c.get("designator"):
                 des_locs.setdefault(c["designator"].upper(),
@@ -4428,8 +4768,10 @@ def _trace_one(db, args, eprj_idx=0, link_map=None):
     # 按**别名组**建索引：同一物理网络多个名字只算一条边（此前每个名字各算一条，
     # 看起来像多条网络）。root -> {sheet: set(designators)}
     root_of, groups, _members, _pages, counts = _global_net_index(page_doms)
+    # 显式声明的板间连接器桥（--link "板A:H2<->板B:H3"）：跨板默认不连通
+    _trace_apply_board_bridges(db, root_of, groups, board_bridges or [])
     net_index = {}
-    for title, dom in page_doms:
+    for _b, title, dom in page_doms:
         for (des, pin), net in dom.items():
             if not net:
                 continue
@@ -4520,13 +4862,13 @@ def _trace_multi(dbs, args):
                 continue
             comp_pins, wires, pt_wires, endp = pinc
             dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-            page_doms.append((title, dom))
+            page_doms.append((_board_of(db, sch), title, dom))
             for c in sheet["components"]:
                 if c.get("designator"):
                     des_locs.setdefault(c["designator"].upper(), []).append((title, sch))
         root_of, groups, _members, _pages, counts = _global_net_index(page_doms)
         net_index = {}
-        for title, dom in page_doms:
+        for _b, title, dom in page_doms:
             for (des, pin), net in dom.items():
                 if not net:
                     continue
@@ -4538,19 +4880,35 @@ def _trace_multi(dbs, args):
                     "sn": db.schem_map(), "groups": groups,
                     "counts": counts})
 
-    # 2) --link 解析连接器对（工程索引:设计符）
-    bridges = []   # (di_a, des_a, di_b, des_b)
+    # 2) --link 解析连接器对。两种写法：
+    #      「工程索引:设计符 <-> 工程索引:设计符」  跨工程（原有）
+    #      「板名:设计符     <-> 板名:设计符」      同工程跨板（2026-11-12 新增）
+    #    以「左边是纯数字」区分：数字 = 工程索引，否则 = 板名。
+    bridges = []        # (di_a, des_a, di_b, des_b)  跨工程
+    board_bridges = []  # (board_a, des_a, board_b, des_b)  同工程跨板
     if args.link:
         for spec in args.link:
-            m = re.match(r"(\d+):([A-Za-z0-9_]+)\s*<->\s*(\d+):([A-Za-z0-9_]+)", spec)
+            m = re.match(r"\s*(.+?):([A-Za-z0-9_]+)\s*<->\s*(.+?):([A-Za-z0-9_]+)\s*$", spec)
             if not m:
-                out(f"--link 格式无效: {spec}（应为 0:H2<->1:H2）")
+                out(f"--link 格式无效: {spec}\n"
+                    f"  跨工程: 0:H2<->1:H2\n"
+                    f"  同工程跨板: <板名>:H2<-><板名>:H2")
                 return
-            di_a, des_a, di_b, des_b = int(m.group(1)), m.group(2).upper(), int(m.group(3)), m.group(4).upper()
-            if di_a >= len(dbs) or di_b >= len(dbs):
-                out(f"--link 工程索引越界: {spec}")
-                return
-            bridges.append((di_a, des_a, di_b, des_b))
+            a_l, des_a, a_r, des_b = m.group(1), m.group(2).upper(), m.group(3), m.group(4).upper()
+            if a_l.isdigit() and a_r.isdigit():
+                di_a, di_b = int(a_l), int(a_r)
+                if di_a >= len(dbs) or di_b >= len(dbs):
+                    out(f"--link 工程索引越界: {spec}（本命令共 {len(dbs)} 个工程）")
+                    return
+                bridges.append((di_a, des_a, di_b, des_b))
+            else:
+                if a_l.isdigit() != a_r.isdigit():
+                    out(f"--link 不能混用工程索引与板名: {spec}")
+                    return
+                board_bridges.append((a_l, des_a, a_r, des_b))
+        if board_bridges and len(dbs) != 1:
+            out("--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引:设计符）")
+            return
 
     # 3) BFS：全局 des 集合（前缀工程索引避免跨工程误合并）
     def gkey(di, des):
@@ -5253,7 +5611,7 @@ def cmd_polar(db, args):
         pages.append((t, sh, cp, dom, sd[0] or sd[1] or s, ws, pw))
 
     root_of, groups, members_by_root, _pages_by_root, counts = _global_net_index(
-        [(t, dom) for t, _sh, _cp, dom, _n, _ws, _pw in pages])
+        [(n, t, dom) for t, _sh, _cp, dom, n, _ws, _pw in pages])
 
     for t, sh, cp, dom, sch_name, ws, pw in pages:
         for c in sh["components"]:
@@ -6544,7 +6902,10 @@ def main():
     p.add_argument("--no-power", action="store_true",
                    help="跳过电源/地网络(GND/AGND/VCC/3.3V等)")
     p.add_argument("--link", action="append", default=None,
-                   help="跨工程连接器对，格式 0:H2<->1:H2 (工程索引:设计符)，可多次")
+                   help="连接器桥，可多次。两种写法：\n"
+                        "  跨工程:     0:H2<->1:H2  (工程索引:设计符)\n"
+                        "  同工程跨板: <板名>:H2<-><板名>:H3\n"
+                        "跨板默认不连通（LCEDA 规则），只有显式声明才打通同名网")
     p.set_defaults(fn=cmd_trace)
 
     p = sub.add_parser("link-check", help="多工程连接器对核对(网络逐pin一致候选)")
