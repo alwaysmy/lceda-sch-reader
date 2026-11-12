@@ -3194,9 +3194,6 @@ def resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
     pin_hit = {}   # (des,pin) -> [命中端点...]（重名引脚(如 VDD×5)各保留命中点，不互相覆盖）
     endp_net = {}
     endp_all = set()
-    # 短接符/0Ω 跳线桥接的端点对。桥接语义 = 两个**不同**网络在板上物理连通，
-    # 两个名字**不是别名**（详见下方别名闭包处的说明）。
-    bridged = set()
     for n in sheet["nets"]:
         for px, py in n["points"]:
             npt = norm_pt((px, py))
@@ -3265,7 +3262,6 @@ def resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
             k1 = (des, pin_key(plist[1]))
             if k0 in pin_hit and k1 in pin_hit:
                 union(pin_hit[k0][0], pin_hit[k1][0])
-                bridged.add((pin_hit[k0][0], pin_hit[k1][0]))
     # Short Symbol（无 title 的合成 SHORT 实例，sym_type=22）：两脚同网络
     for key, plist in list(comp_pins.items()):
         des = key if isinstance(key, str) else key[0]
@@ -3276,27 +3272,11 @@ def resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
             k1 = (des, pin_key(plist[1]))
             if k0 in pin_hit and k1 in pin_hit:
                 union(pin_hit[k0][0], pin_hit[k1][0])
-                bridged.add((pin_hit[k0][0], pin_hit[k1][0]))
 
     # 4) 连通域 -> 域内引脚 + 已知网络名
-    #
-    # ⚠ 短接符 / 0Ω 跳线的两脚**在同一个连通域里**（union 已把它们合并），
-    #   但这个域两侧各自带着不同的网络名（A 侧叫 MGT_RX0_P，B 侧叫 USB3_RX_N）。
-    #   如果直接把「域内所有名字」给域内每个引脚，短接符两脚就会各得到
-    #   两个名字，再经 _global_net_index 的别名闭包扩散到全工程，
-    #   最终把 4 对独立的 GTP 收发通道并成一组。
-    #
-    #   正确语义：**短接/0Ω 只桥接几何连通性，不合并网络名**。
-    #   每个引脚只取「自己那一侧」的网名。
-    #
-    #   实现：并查集不支持删边，改为**先记录每个端点原始网名**，
-    #   ``dom_nets`` 仍按完整域聚合（供 trace 的物理连通性使用），
-    #   但 ``result`` 输出时优先用「本引脚命中点自己的网名」，
-    #   只有当本引脚所在端点没有网名时，才回退到域名字集合。
     domain_of_pt = {}
     for p in parent:
         domain_of_pt[p] = find(p)
-
     dom_nets = {}   # domain -> set(net)
     for (des, pin), pts in pin_hit.items():
         for pt in pts:
@@ -3322,21 +3302,9 @@ def resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
     #    电源/地判定复用模块级 POWER_NET_RE（trace 同源，避免两份正则漂移）
     # 5) 普通两脚无源器件不再传播网络名；两侧网络保持独立，器件作为中间 hop。
 
-    # 别名闭包：**只对显式别名成立**，即同一根线被赋了多个名字
-    # （NET_SEP 多值串，官方约定网络名不含该分隔符）。
-    #
-    # ⚠ 这里**不能**把「同一连通域里出现的多个网络名」当成别名：
-    #   短接符（sym_type=22）/ 0Ω 跳线的语义就是「让两个**不同**网络
-    #   在板上物理连通」，两脚的网络名本就不同。若把这种域当成别名组，
-    #   会沿差分链传递闭包，把整组独立网络并成一个名字。
-    #   实测（USB3_Artix_GTP）：MGT_RX0_P␟USB3_TX_P、MGT_RX2_P␟USBC_TX_P
-    #   等 8 条不同短接符各自成组，闭包后 MGT_RX0_P/RX2_P/TX0_P/TX2_P/
-    #   USB3_RX_N/USB3_TX_P/USBC_RX_P/USBC_TX_P 全被并成一组，
-    #   导致 FPGA GTP 页上 4 对完全独立的 GTP 收发通道被误报为短接。
-    #
-    # 正确语义：域内多名字 = 该域被短接符桥接，各名字仍是**独立网络**，
-    # 只把「域内已知名字」原样保留给本域引脚；别名关系仅来自单个
-    # value 串内的多值（net_tokens 的产物），不做跨域传递闭包。
+    # 同页显式同名网属于同一逻辑网络。某个物理域经有效短接已有 A/B
+    # 别名时，另一处单独绘制的 A 也必须得到 B；仅闭包已有名称集合，
+    # 不改变几何域、不跨普通有源件，也不把别名状态带到其它页。
     alias_parent = {}
 
     def alias_root(name):
@@ -3345,60 +3313,25 @@ def resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
             name = alias_parent[name]
         return name
 
-    # 仅闭包「单个多值串内部」的别名（同一条线的多个名字），
-    # 不跨域合并——域与域之间的隔离由几何连通性保证。
-    #
-    # 但**短接符/0Ω 跳线桥接的两个域**必须显式断开：它们的名字虽然出现在
-    # 同一个连通域里，语义上是两个独立网络（这正是短接符存在的意义——
-    # 让 A、B 两条不同的线在板上连起来）。把桥接对记进 ``bridged``，
-    # 后面阻止它们进入同一别名组。
-    for n in sheet["nets"]:
-        toks = [t for t in net_tokens(n.get("net")) if t]
-        for t in toks:
-            alias_parent.setdefault(t, t)
-        for t in toks[1:]:
-            alias_parent[alias_root(t)] = alias_root(toks[0])
-
-    # 别名组 = 同一根线被赋了多个名字（EDA 的显式多命名，见 net_tokens）。
-    # 这类组可以安全地闭包——同一个名字在别处绘制时也是同一网络。
-    #
-    # ⚠ 但**短接符 / 0Ω 跳线桥接产生的「域内多名字」不能当别名组**：
-    #   短接符的语义是「让两个不同网络在板上物理连通」，两脚的网络名
-    #   本来就不同。若把这个域里的名字并成一组，会沿差分链传递闭包，
-    #   把整组独立网络并成一个名字。
-    #   实测（USB3_Artix_GTP）：8 条不同短接符各自桥接一对网络
-    #   （MGT_RX0_P␟USB3_TX_P、MGT_RX2_P␟USBC_TX_P …），闭包后
-    #   MGT_RX0_P/RX2_P/TX0_P/TX2_P/USB3_RX_N/USB3_TX_P/USBC_RX_P/
-    #   USBC_TX_P 全被并成一组，导致 FPGA GTP 页上 4 对完全独立的
-    #   GTP 收发通道被误报为短接。
-    #
-    # 正确语义：**域的连通性由几何保证，别名不跨域传播**。
-    # 域内已知名字原样保留给本域引脚（result 输出已按域取），
-    # 只有「单个 value 串内的多 token」才构成别名。
+    for names in dom_nets.values():
+        ordered = sorted(names)
+        for name in ordered:
+            alias_parent.setdefault(name, name)
+        for name in ordered[1:]:
+            alias_parent[alias_root(name)] = alias_root(ordered[0])
     alias_groups = {}
     for name in alias_parent:
         alias_groups.setdefault(alias_root(name), set()).add(name)
+    for domain, names in list(dom_nets.items()):
+        if names:
+            dom_nets[domain] = alias_groups[alias_root(next(iter(names)))]
 
     # 6) 汇总（重名引脚多命中点：合并所有命中点的域网络）
-    #
-    # ⚠ **每个引脚只取自己命中点上的网名**（精确顶点匹配），
-    #   不要取「整个连通域的全部网名」。
-    #   短接符/0Ω 把两个不同网络并进同一域后，域内会有两个名字；
-    #   若两个名字都发给短接符两脚，两脚就都"属于两个网络"，
-    #   再经 _global_net_index 的别名闭包扩散，会把整组独立网络并成一个。
-    #   实测（USB3_Artix_GTP）：MGT_RX0_P␟USB3_RX_N 等 8 对短接符
-    #   导致 4 对完全独立的 GTP 收发通道被误报为短接。
-    #   只有命中点**本身没有网名**时，才回退到域名字集合（保持原有
-    #   "未命名走线推断网络名"的能力）。
     result = {}
     for (des, pin), pts in pin_hit.items():
         ns = set()
         for pt in pts:
-            own = [t for t in net_tokens(endp_net.get(pt)) if t]
-            if own:
-                ns |= set(own)
-            else:
-                ns |= dom_nets.get(domain_of_pt[pt], set())
+            ns |= dom_nets.get(domain_of_pt[pt], set())
         result[(des, pin)] = NET_SEP.join(sorted(ns))
         # 加性出参：域标识（未命名网络也可用，供 netgraph 物理连通性判断）
         if domain_out is not None and pts:
