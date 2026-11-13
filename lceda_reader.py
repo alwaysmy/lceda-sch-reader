@@ -3729,6 +3729,20 @@ def _expand_cbb(db, sheet, comp_pins, result, depth=0):
                 pin_parent[p["pin"]] = toks
         # 展开：模板引脚所在域触及端口内部网络 -> 并入对应父网络。
         # 条目位号 = 实例位号.成员位号（母图位号优先，回退模板位号）
+        #
+        # ⚠ **模板内部网络名不得泄漏成母图全局名**（2026-11-14 修）
+        #
+        # 现状问题：模板里的 `VIN`/`VOUT`/`HV_OPA_IN` 等是**模板内部**的
+        # 网络名，每个 CBB 副本都叫一样。原实现把它们原样并进 result，
+        # 之后 _global_net_index 的别名闭包会按"同名即同网"跨 CBB 打通：
+        #   实测 Piezo_Driver：VCC_12V␟VIN（CBB1）与 VCC_-12V␟VIN（CBB4）
+        #   因共享 `VIN` 被闭包 ⇒ 12 个电源轨（±1.25/±10.5/±12/3V3/5.3V/
+        #   VEE/VIN/VOUT…）并成一组，pinmap 完全失真。
+        #
+        # 正确语义：**CBB 端口是唯一的连通出口**。模板内部名只在
+        # 该实例内部有意义，对外只暴露父网络名。
+        # 做法：父网络命中时只写父名；未命中（真正的内部网）写成
+        # `实例位号.内部名` 的实例作用域名，避免跨实例撞名。
         for (tdes, tpin), net in t_dom.items():
             if tdes.startswith(("PORT", "SHORT")):
                 continue
@@ -3739,10 +3753,14 @@ def _expand_cbb(db, sheet, comp_pins, result, depth=0):
             for pname, ptoks in port_net.items():
                 if (toks & ptoks) and pname in pin_parent:
                     hit |= pin_parent[pname]
-            if hit:
-                mdes = members.get(t_des2cid.get(tdes) or "", tdes)
-                result[(f"{des}.{mdes}", tpin)] = \
-                    NET_SEP.join(sorted(toks | hit))
+            if not hit:
+                continue                      # 未连母图：本就不进 result
+            mdes = members.get(t_des2cid.get(tdes) or "", tdes)
+            # 只保留父网络名（hit）；模板内部名留作内部可见的 scoped 名，
+            # 不参与全局别名闭包。
+            scoped = {f"{des}.{t}" for t in toks if t not in hit}
+            result[(f"{des}.{mdes}", tpin)] = NET_SEP.join(
+                sorted(hit | scoped))
 
 
 def collect_two_pin_bridges(db, sheet, comp_pins, pinmap, endp=None):
