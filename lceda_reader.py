@@ -2082,9 +2082,10 @@ class Eprj3DB(SchemaBackend):
     目录：``<root>/<name>.eprj3``（工程索引 JSON）+ ``sch/<板>/<页>.esch2``
     + ``pcb/<板>.epcb2``。记录仍为 ``{type,id,ticket}||{data}|`` 行式 JSON。
 
-    坐标：V4 页面 Y 向上（CANVAS.yAxisDirection=up），统一减 CANVAS 原点后
-    取反，归一化为 V2 的 Y 向下语义（与 Epro2DB 同规则）；PCB 坐标单位 mil，
-    只服务 pcbsch 属性核对，不参与 SCH 几何。
+    坐标：实测 V4 页面/符号坐标数值与 .epro2 存储值一致，减 CANVAS 原点后
+    不取反、不取反旋转角（与 Epro2DB 的 Y 翻转规则不同，见类参数与
+    probes/verify_eprj3_backend.py）；PCB 坐标单位 mil，只服务 pcbsch
+    属性核对，不参与 SCH 几何。
 
     与 V3 的差异按 docs/eprj3与V4格式调研-2026-10-01.md 处理：
     docType 为字符串（SCH_PAGE/SYMBOL/DEVICE/FOOTPRINT/PCB/INSTANCE）、
@@ -2125,6 +2126,7 @@ class Eprj3DB(SchemaBackend):
         self._sym_cache = {}
         self._rec_cache = {}
         self._sym_title_idx = None
+        self._cbb_inst_idx = None
         self._pcb_loaded = False
         self._load_sch()
 
@@ -2134,12 +2136,19 @@ class Eprj3DB(SchemaBackend):
         """文档新旧排序依据：DOCHEAD.updateTime，其次最大 ticket。"""
         head = doc.get("head") or {}
         tickets = [h.get("ticket") or 0 for h, _b in doc.get("records") or []]
-        return (head.get("updateTime") or 0, max(tickets, default=0))
+        tickets.extend(m[0] for m in doc.get("delete_marks") or [])
+        # 官方 V4 平票规则：ticket 相同取 client 字典序更大者。
+        return (head.get("updateTime") or 0, max(tickets, default=0),
+                str(head.get("client") or ""))
 
     @staticmethod
     def _merge_records(records):
         """同 id 多记录按 ticket 取最大（V4 判优键=文档+归一化 id，type 不参与；
-        平票按后出现者优先，足够覆盖本地保存的单文件场景）。"""
+        平票按后出现者优先，足够覆盖本地保存的单文件场景）。
+
+        body 为 None 表示官方“空 body=删除”墓碑：它参与 ticket 竞争，
+        消费点必须跳过；不能把它当空对象继续解析。
+        """
         best = {}
         order = []
         for i, (h, b) in enumerate(records):
@@ -2169,31 +2178,59 @@ class Eprj3DB(SchemaBackend):
                     h = json.loads(head)
                 except ValueError:
                     continue
-                try:
-                    b = json.loads(body.rstrip("|") or "{}")
-                except ValueError:
-                    b = {}
+                # 行尾只允许一个记录终止符 '|'，不能用 rstrip 把 JSON 字符串
+                # 末尾的字面 '|' 一并吃掉。空 body / 非对象载荷按墓碑处理。
+                raw = body[:-1] if body.endswith("|") else body
+                raw = raw.strip()
+                if not raw:
+                    b = None
+                else:
+                    try:
+                        b = json.loads(raw)
+                    except ValueError:
+                        b = None
+                    if b is not None and not isinstance(b, dict):
+                        b = None
                 t = h.get("type")
                 if t == "DOCHEAD":
+                    if b is None:
+                        cur = None
+                        continue
                     cur = {"uuid": b.get("uuid"), "docType": b.get("docType"),
                            "head": dict(b), "records": [], "meta": {},
                            "canvas": {}, "file": str(path), "kind": kind,
-                           "board": Path(path).parent.name}
+                           "board": Path(path).parent.name,
+                           "delete_marks": []}
                     if cur["uuid"]:
                         docs.append(cur)
                     continue
                 if cur is None:
                     continue
                 if t == "META":
-                    cur["meta"] = b
+                    # 官方规定 META 不能用空 body 删除；空载荷时保留旧值。
+                    if b is not None:
+                        cur["meta"] = b
                 elif t == "CANVAS":
-                    cur["canvas"] = b
+                    if b is not None:
+                        cur["canvas"] = b
+                elif t == "DELETE_DOC":
+                    # 文档删除标记：isDelete=false 可撤销；按 ticket 最高者生效。
+                    if b is not None:
+                        cur["delete_marks"].append(
+                            (h.get("ticket") or 0, bool(b.get("isDelete"))))
                 else:
                     cur["records"].append((h, b))
         for d in docs:
             d["records"] = self._merge_records(d["records"])
+            marks = d.get("delete_marks") or []
+            d["deleted"] = bool(marks and max(marks)[1])
+            rank = self._rank(d)
             old = self._docs.get(d["uuid"])
-            if old is not None and self._rank(old) >= self._rank(d):
+            if old is not None and self._rank(old) >= rank:
+                continue
+            if d["deleted"]:
+                self._docs.pop(d["uuid"], None)
+                self._doc_file.pop(d["uuid"], None)
                 continue
             self._docs[d["uuid"]] = d
             self._doc_file[d["uuid"]] = Path(path)
@@ -2265,6 +2302,54 @@ class Eprj3DB(SchemaBackend):
     def pcb_docs(self):
         return [(u, t) for u, t, _b, _dt in self.sheets(3)]
 
+    # ---------------------------------------------------------- CBB
+    def cbb_instances(self):
+        """V4 复用块实例映射（INSTANCE 文档）。
+
+        INSTANCE uuid 编码与 V3 相同：
+        ``<sch>_$<母图页>~<实例cid>_$<模板页>``；
+        INSTANCE_ATTR.id = 模板页内元件 cid，
+        INSTANCE_ATTR.Designator = 母图位号。
+        返回 ``{(母图页uuid, 实例cid): {"src": 模板页uuid,
+        "members": {模板元件cid: 母图位号}}}``。
+        """
+        if self._cbb_inst_idx is not None:
+            return self._cbb_inst_idx
+        idx = {}
+        for u, d in self._docs.items():
+            if d["docType"] != "INSTANCE":
+                continue
+            parts = u.split("_$")
+            if len(parts) < 3 or "~" not in parts[1]:
+                continue
+            page, inst_cid = parts[1].split("~", 1)
+            src = parts[2]
+            if not src:
+                continue
+            members = {}
+            for h, b in d["records"]:
+                if h.get("type") != "INSTANCE_ATTR":
+                    continue
+                if isinstance(b, dict) and b.get("Designator"):
+                    members[h.get("id")] = b["Designator"]
+            idx[(page, inst_cid)] = {"src": src, "members": members}
+        self._cbb_inst_idx = idx
+        return idx
+
+    def cbb_symbol_board_map(self):
+        """CBB 黑盒符号（SYMBOL META docType=17）：title 即模板板名。"""
+        if self._cbb_sym_map is None:
+            m = {}
+            for u, d in self._docs.items():
+                if d["docType"] != "SYMBOL":
+                    continue
+                mt = d["meta"] or {}
+                if mt.get("docType") == 17 and mt.get("title"):
+                    m[u] = mt["title"]
+                    m.setdefault(mt["title"], mt["title"])
+            self._cbb_sym_map = m
+        return self._cbb_sym_map
+
     # ---------------------------------------------------------- 记录转换
     def _origin(self, d):
         c = d.get("canvas") or {}
@@ -2286,6 +2371,8 @@ class Eprj3DB(SchemaBackend):
         if doc_type == 3:
             out = []
             for h, b in d["records"]:
+                if b is None:       # 删除墓碑
+                    continue
                 t = h.get("type")
                 if t == "COMPONENT":
                     out.append(["COMPONENT", h.get("id"), 0,
@@ -2319,7 +2406,10 @@ class Eprj3DB(SchemaBackend):
         comps, attrs, texts = [], [], []
         wires = {}       # wire id -> [[x1,y1,x2,y2],...]
         wire_order = []
+        bus_entries = []
         for h, b in d["records"]:
+            if b is None:           # 删除墓碑（PIN/COMPONENT/WIRE/...）
+                continue
             t = h.get("type")
             if t == "COMPONENT":
                 # 页面/符号/旋转换算由类参数标定（见类头部注释）。
@@ -2338,6 +2428,29 @@ class Eprj3DB(SchemaBackend):
                 wid = h.get("id")
                 wires.setdefault(wid, [])
                 wire_order.append(wid)
+            elif t == "BUS":
+                # V4 总线与 V3 同语义：BUS.busEntry 是嵌在 body 里的入口表，
+                # bus id 同时是总线图形 LINE 的 lineGroup；合成同 id 的 WIRE
+                # 记录，parse_sheet 再用 ATTR NET（如 BUS[0:5]）命名。
+                bid = h.get("id")
+                wires.setdefault(bid, [])
+                wire_order.append(bid)
+                be = b.get("busEntry")
+                if isinstance(be, dict):
+                    for eid, e in be.items():
+                        if not isinstance(e, dict):
+                            continue
+                        ex = e.get("pointX")
+                        if ex is None:
+                            ex = e.get("x")
+                        ey = e.get("pointY")
+                        if ey is None:
+                            ey = e.get("y")
+                        bus_entries.append([
+                            "BUSENTRY", eid, bid, e.get("order") or 0,
+                            (ex or 0) - ox,
+                            ((ey or 0) - oy) * self.PAGE_Y_SIGN,
+                            e.get("rotation") or 0])
             elif t == "LINE":
                 gid = b.get("lineGroup")
                 if gid in wires:
@@ -2365,6 +2478,7 @@ class Eprj3DB(SchemaBackend):
             if segs:
                 out.append(["WIRE", wid, segs, None, 0])
         out.extend(texts)
+        out.extend(bus_entries)
         self._rec_cache[ck] = out
         return out
 
@@ -2410,6 +2524,8 @@ class Eprj3DB(SchemaBackend):
         pins, names, numbers, ptypes, parts = {}, {}, {}, {}, []
         bbox = None
         for h, b in d["records"]:
+            if b is None:           # 删除墓碑
+                continue
             t = h.get("type")
             if t == "PART":
                 parts.append(h.get("id"))
@@ -3068,6 +3184,31 @@ def parse_value(description):
 
 # ---------------------------------------------------------------- 输出层
 
+_GENERIC_PART_RE = re.compile(r"^(?:pid[0-9a-f]{8,}|[0-9a-f]{16})$", re.I)
+
+
+def _display_title(c, dev):
+    """元件可读名：官方生成器用固定/哈希 16hex partId 占位，
+    真实名字在 COMPONENT.attrs.DeviceName 或 DEVICE META.title；
+    真实客户端的 partId（如 ``CL05B104KB54PNC.1``）保持原样。"""
+    title = c.get("title") or ""
+    if not title or not _GENERIC_PART_RE.match(title):
+        return title
+    raw = (c.get("attrs") or {}).get("DeviceName")
+    if raw:
+        try:
+            obj = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            obj = None
+        if isinstance(obj, dict) and obj.get("name"):
+            return str(obj["name"])
+    d = dev.get(c.get("device_uuid") or c.get("symbol_uuid") or "",
+                ("", "", ""))
+    if d and d[0]:
+        return str(d[0])
+    return title
+
+
 def _fmt_comp(c, dev, with_value=True):
     # 器件信息优先按 Device uuid 查（devices 表是型号/描述真源）；
     # Symbol uuid 仅作无 Device 属性实例的兜底——同一符号可被多个器件复用，
@@ -3076,7 +3217,7 @@ def _fmt_comp(c, dev, with_value=True):
                 ("", "", ""))
     row = {
         "designator": c.get("designator"),
-        "title": c["title"],
+        "title": _display_title(c, dev),
         "symbol_uuid": c.get("symbol_uuid"),
         "device_uuid": c.get("device_uuid"),
     }
@@ -3107,10 +3248,8 @@ def cmd_list(db, args):
         d, n = sn.get(sch, ("?", "?"))
         out(f"  [sch={d:12s}] {title}")
     out("\n== 非原理图文档 ==")
-    for uuid, title, sch, dt in db.sheets():
-        if dt == 1:
-            continue
-        out(f"  [docType={dt}] {title}")
+    for uuid, title in db.pcb_docs():
+        out(f"  [docType=3] {title}")
 
 
 def cmd_boards(db, args):
@@ -4263,6 +4402,7 @@ def cmd_pinmap(db, args):
         sys.exit(2)
     comp_pins, wires, pt_wires, endp = _collect_pinmap_data(
         db, sheet, page)
+    dev = db.device_map()
 
     # 每个引脚 -> 最近 WIRE 端点（容差2）-> net + 同 wire 的其他引脚
     rows = []
@@ -4346,7 +4486,7 @@ def cmd_pinmap(db, args):
         sym_t = None
         if comp_pins.get((des, c["cid"])):
             sym_t = comp_pins[(des, c["cid"])][0].get("sym_type")
-        rows.append({"designator": des, "symbol": c["title"],
+        rows.append({"designator": des, "symbol": _display_title(c, dev),
                      "symbol_type": sym_t, "dnp": _is_unpopulated(c),
                      "pins": pinmap})
     # 连通域网络名解析：为 net 为空的引脚推断网络名（走线拓扑，无启发式噪声）。
@@ -5683,7 +5823,7 @@ def cmd_polar(db, args):
             url = ds_url.get(mpn) or ds_url.get(dtitle) or ""
             row = {
                 "designator": des, "page": t, "schematic": sch_name,
-                "device": mpn, "title": c.get("title") or "",
+                "device": mpn, "title": _display_title(c, dmap),
                 "matched_by": "prefix" if hit_prefix else "pin-names",
                 "pins": pins_out,
                 "polarity_resolved": not unresolved,
