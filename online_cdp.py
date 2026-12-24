@@ -186,6 +186,17 @@ def _parse_client_version(title):
     return matches[-1] if matches else None
 
 
+def _classify_editor_mode(mode_str):
+    u = str(mode_str or "").upper()
+    if "HALF_OFFLINE" in u:
+        return "half_offline"
+    if "OFFLINE" in u:
+        return "offline"
+    if "ONLINE" in u:
+        return "online"
+    return "unknown"
+
+
 def probe_runtime_and_warn(sess, stream=sys.stderr):
     """核对客户端版本并探测未公开内部对象，输出显式警告并返回审计字典。"""
     info = sess.eval_await("""(async function(){
@@ -193,6 +204,8 @@ def probe_runtime_and_warn(sess, stream=sys.stderr):
       const pm = (typeof SCH !== 'undefined' && SCH.gVars) ? SCH.gVars.projectMgr : null;
       return {
         title: document.title || '',
+        editorMode: String(window.PRO_EDITOR_MODE || ''),
+        url: String(location.href || ''),
         hasExtApi: typeof _EXTAPI_ROOT_ !== 'undefined',
         probes: {
           docMemoryManager: has(() => SCH.docMemoryManager.getOrInitDoc),
@@ -204,9 +217,17 @@ def probe_runtime_and_warn(sess, stream=sys.stderr):
       };
     })()""")
     title = info.get("title") or sess.target.get("title") or ""
+    editor_mode = info.get("editorMode") or ""
+    mode_kind = _classify_editor_mode(editor_mode)
     ver = _parse_client_version(title)
     probes = info.get("probes") or {}
     warnings = []
+
+    if mode_kind in ("half_offline", "offline"):
+        warnings.append(
+            f"当前客户端运行在 {mode_kind} 模式（PRO_EDITOR_MODE={editor_mode!r}），"
+            f"导出的是本地/半离线工程而非纯云端工作区。"
+        )
 
     if not info.get("hasExtApi"):
         raise OnlineCdpError("当前窗口未加载官方 _EXTAPI_ROOT_（请先在立创 EDA 中打开工程）")
@@ -241,6 +262,9 @@ def probe_runtime_and_warn(sess, stream=sys.stderr):
 
     return {
         "clientVersion": ver,
+        "editorMode": editor_mode,
+        "modeKind": mode_kind,
+        "url": info.get("url") or "",
         "tested": tested,
         "testedPrefixes": list(TESTED_VERSION_PREFIXES),
         "probes": probes,
@@ -283,6 +307,8 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
                   return {
                     title: stem,
                     docTitle: document.title || '',
+                    editorMode: String(window.PRO_EDITOR_MODE || ''),
+                    url: String(location.href || ''),
                     size: u8.length,
                     b64: btoa(bin)
                   };
@@ -296,17 +322,30 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
                     with open(out_path, "wb") as fp:
                         fp.write(raw_bytes)
                     ver = _parse_client_version(off.get("docTitle") or sess.target.get("title") or "")
+                    editor_mode = off.get("editorMode") or ""
+                    mode_kind = _classify_editor_mode(editor_mode)
+                    warnings = []
+                    if mode_kind in ("half_offline", "offline"):
+                        warnings.append(
+                            f"当前客户端运行在 {mode_kind} 模式（PRO_EDITOR_MODE={editor_mode!r}），"
+                            f"导出的是本地/半离线工程而非纯云端工作区。"
+                        )
+                        print(f"[lceda_online_cdp] 注意: {warnings[-1]}", file=log_stream)
                     audit = {
                         "method": "official_getProjectFile",
                         "clientVersion": ver,
+                        "editorMode": editor_mode,
+                        "modeKind": mode_kind,
+                        "url": off.get("url") or "",
                         "tested": bool(ver and any(ver.startswith(p) for p in TESTED_VERSION_PREFIXES)),
                         "testedPrefixes": list(TESTED_VERSION_PREFIXES),
                         "bytes": len(raw_bytes),
                         "counts": {"bytes": len(raw_bytes)},
-                        "warnings": [],
+                        "warnings": warnings,
                     }
                     print(
-                        f"[lceda_online_cdp] 官方 API 导出完成: {stem} ({len(raw_bytes)} B) -> {out_path}",
+                        f"[lceda_online_cdp] 官方 API 导出完成: {stem} "
+                        f"(mode={mode_kind}, {len(raw_bytes)} B) -> {out_path}",
                         file=log_stream,
                     )
                     return out_path, audit

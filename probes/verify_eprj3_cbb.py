@@ -103,17 +103,31 @@ def compare(name, path3, path2):
     check_list(db3, name)
 
 
-def check_fresnel_cbb():
+def check_fresnel_cbb(path3=DEFAULT_FRESNEL3):
     print("\nFresnel CBB 位号")
-    if not os.path.exists(DEFAULT_FRESNEL3):
+    if not os.path.exists(path3):
         print("  跳过：Fresnel .eprj3 不存在")
         return
-    _db, rows = netlist(DEFAULT_FRESNEL3)
-    en = next((r for r in rows if r["net"] == "EN/SYNC"), None)
-    comps = set((en or {}).get("components") or [])
-    check("EN/SYNC 含 CBB200.U200", "CBB200.U200" in comps, str(sorted(comps)[:12]))
-    check("EN/SYNC 含 CBB200 黑盒", "CBB200" in comps)
-    check("EN/SYNC 成员数 >= 20", len(comps) >= 20, str(len(comps)))
+    _db, rows = netlist(path3)
+    pwr_en = next((r for r in rows if r["net"] == "ANALOG_PWR_EN"), None)
+    pwr_en_comps = set((pwr_en or {}).get("components") or [])
+    check("ANALOG_PWR_EN 含 CBB200.U200", "CBB200.U200" in pwr_en_comps,
+          str(sorted(pwr_en_comps)[:12]))
+    check("ANALOG_PWR_EN 含 CBB200 黑盒", "CBB200" in pwr_en_comps,
+          str(sorted(pwr_en_comps)[:12]))
+
+    sync_clk = next((r for r in rows if r["net"] == "PWR_SYNC_CLK_P"), None)
+    sync_comps = set((sync_clk or {}).get("components") or [])
+    check("PWR_SYNC_CLK_P 含 CBB200.U200", "CBB200.U200" in sync_comps,
+          str(sorted(sync_comps)[:12]))
+
+    # 模板板内部 EN/SYNC 应保持 3 块模板板各自隔离，不串并母板 CBB200.*
+    en_rows = [r for r in rows if r["net"] == "EN/SYNC"]
+    check("EN/SYNC 模板板隔离无跨板串并",
+          len(en_rows) == 3 and all(
+              not any(str(c).startswith("CBB200") for c in (r.get("components") or []))
+              for r in en_rows),
+          str([sorted(r.get("components") or []) for r in en_rows]))
 
 
 if __name__ == "__main__":
@@ -122,7 +136,7 @@ if __name__ == "__main__":
     m3 = os.environ.get("LCEDA_MMC_EPRJ3", DEFAULT_MMC3)
     m2 = os.environ.get("LCEDA_MMC_EPRO2", DEFAULT_MMC2)
     compare("Fresnel", f3, f2)
-    check_fresnel_cbb()
+    check_fresnel_cbb(f3)
     compare("MMC", m3, m2)
     print()
     print("ALL: %s" % ("PASS" if not FAILS else "FAIL(%d)" % len(FAILS)))
