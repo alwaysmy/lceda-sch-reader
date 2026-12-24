@@ -1313,8 +1313,11 @@ class Epro2DB(SchemaBackend):
         for i, ln in enumerate(lines):
             head, _, body = ln.partition("||")
             # JSON object key order and whitespace are not format semantics.
-            # Parse the header before selecting document-state records; a
-            # fixed prefix search loses valid reordered/escaped type fields.
+            # 保守预筛：DOCHEAD/META/DELETE_DOC 与 \u 转义均不出现时，绝不可
+            # 能是文档状态记录，跳过 json.loads（语义 100% 等价）。
+            if ("DOCHEAD" not in head and "META" not in head
+                    and "DELETE_DOC" not in head and "\\u" not in head):
+                continue
             h = self._jl(head)
             if not h:
                 continue
@@ -1395,7 +1398,7 @@ class Epro2DB(SchemaBackend):
         seq = 0
         for si, (s, e, _t) in enumerate(d["segs"]):
             for ln in lines[s:e]:
-                head, _, _body = ln.partition("||")
+                head, _, body = ln.partition("||")
                 h = self._jl(head)
                 if not h:
                     continue
@@ -1404,57 +1407,41 @@ class Epro2DB(SchemaBackend):
                 old = best.get(key)
                 if old is None or rank >= old[0]:
                     seq += 1
-                    best[key] = (rank, seq, ln)
-        merged = [v[2] for v in sorted(best.values(), key=lambda x: x[1])]
-        # 墓碑过滤（2026-09-04 实测 V3.2.175）：删除图元落盘为**空 body
-        # 记录**（`|||`）。最新记录 body 为空 = 该 (type,id) 已删除，
-        # 需连带剔除依赖记录——否则删除的导线/总线会带着旧 LINE 几何与
-        # NET 属性在解析中"复活"（实测幽灵线短路 VOUT-GND）。
+                    best[key] = (rank, seq, ln, h, body)
+        ordered = sorted(best.values(), key=lambda x: x[1])
+        # 墓碑过滤 + 几何组声明集：单遍解析 body 并复用 (ln, h, b)，
+        # 避免对同一批 merged 行重复 partition/json.loads 3-4 遍。
         dead = set()
-        for ln in merged:
-            head, _, body = ln.partition("||")
-            h = self._jl(head)
-            if h and not self._jl(body.rstrip("|")):
-                dead.add(str(h.get("id")))
-        # 几何组"声明集"（2026-09-30 实测）：删除导线/总线还有**第二种编码**
-        # ——导出包里该对象的 WIRE/BUS 记录**整体消失**（连空 body 墓碑都不
-        # 留），但 append-only 的 .epru 仍保留它的 LINE 记录（lineGroup = 已
-        # 删对象 id）。只按 lineGroup 聚合就会把这些孤儿几何复活成"幽灵导线"
-        # 并凭空造出短路：实测本机 74 个 .epro2 共 36971 个 lineGroup，其中
-        # 6179 个（16.7%）没有 WIRE/BUS 记录；本工程 MCU 页 PA8↔PA9、
-        # PA6↔PA7 即由此被误判为短接，而官方导出 PDF 里并无这两段线。
-        # 故：只有被声明过的组才接受 LINE。BUS 一并计入——总线图形 LINE 的
-        # lineGroup 就是 bus_id，删除总线时同样丢 BUS 记录。
-        # 护栏：仅当该文档确实使用 WIRE/BUS 声明机制时才过滤，避免误伤
-        # 本就不写 WIRE 记录的 PCB 文档（其走线几何不走 lineGroup）。
         declared = set()
-        for ln in merged:
-            h = self._jl(ln.partition("||")[0])
-            if h and h.get("type") in ("WIRE", "BUS"):
+        parsed = []
+        for _r, _q, ln, h, body in ordered:
+            b = self._jl(body.rstrip("|"))
+            parsed.append((ln, h, b))
+            if not b:
+                dead.add(str(h.get("id")))
+            elif h.get("type") in ("WIRE", "BUS"):
                 declared.add(str(h.get("id")))
         orphans = 0
         if dead or declared:
             kept = []
-            for ln in merged:
-                head, _, body = ln.partition("||")
-                h = self._jl(head)
-                if not h:
-                    kept.append(ln)
-                    continue
+            for ln, h, b in parsed:
                 if str(h.get("id")) in dead:
                     continue
-                b = self._jl(body.rstrip("|")) or {}
-                if h.get("type") == "LINE":
-                    g = b.get("lineGroup")
+                bd = b if isinstance(b, dict) else {}
+                ht = h.get("type")
+                if ht == "LINE":
+                    g = bd.get("lineGroup")
                     if g in dead:
                         continue
                     if declared and g and g not in declared:
                         orphans += 1
                         continue
-                if h.get("type") == "ATTR" and b.get("parentId") in dead:
+                if ht == "ATTR" and bd.get("parentId") in dead:
                     continue
                 kept.append(ln)
             merged = kept
+        else:
+            merged = [ln for ln, _h, _b in parsed]
         if orphans:
             wk = ("v3-orphan-line", str(uuid))
             if wk not in _WARN_ONCE:
@@ -2637,12 +2624,63 @@ def _sniff_zip_backend(path):
     return None
 
 
-def _decrypt_new_eprj2(path):
-    """新版加密 .eprj2 → 解密 → 打包临时 .epro2 → 返回路径。
+_DECRYPT_CACHE_VER = "v1"
+_DECRYPT_CACHE_MAX = 16
+
+
+def _decrypt_cache_path(path):
+    """按 (abspath, mtime_ns, size, ver) 计算本地解密缓存路径。"""
+    import hashlib
+    import tempfile
+    ap = os.path.abspath(path)
+    st = os.stat(ap)
+    sig = f"{_DECRYPT_CACHE_VER}|{ap}|{st.st_mtime_ns}|{st.st_size}"
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
+    base = (os.environ.get("LCEDA_CACHE_DIR")
+            or os.path.join(os.environ.get("LOCALAPPDATA")
+                            or tempfile.gettempdir(),
+                            "lceda_sch_reader", "decrypt_cache"))
+    stem = Path(ap).stem
+    return base, os.path.join(base, f"{stem}_{digest}.epro2")
+
+
+def _prune_decrypt_cache(cache_dir, keep=_DECRYPT_CACHE_MAX):
+    try:
+        items = sorted(
+            (os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
+             if f.endswith(".epro2")),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        )
+        for old in items[keep:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _decrypt_new_eprj2(path, use_cache=True):
+    """新版加密 .eprj2 → 解密 → 打包 .epro2 → 返回路径。
     算法: AES-128-GCM(key=project_history_<branch>.key, iv=history_data.uuid)
           → gzip 解压 → V3 epru 明文。
+    默认按 (abspath, mtime_ns, size) 命中本地缓存，并使用 ZIP_STORED
+    避免对几十 MB 明文二次压缩/解压；传 use_cache=False (--no-cache)
+    则退回进程退出自动清理的临时目录。
     详见 docs/新版eprj2格式逆向与破解.md。"""
     import tempfile
+    cache_dir = cache_path = None
+    if use_cache:
+        try:
+            cache_dir, cache_path = _decrypt_cache_path(path)
+            if os.path.isfile(cache_path) and zipfile.is_zipfile(cache_path):
+                print(f"[lceda_reader] 命中解密缓存 → {cache_path}",
+                      file=sys.stderr)
+                return cache_path
+        except OSError:
+            cache_dir = cache_path = None
+
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
     # Step 1: 找分支历史表获取密钥
@@ -2698,21 +2736,35 @@ def _decrypt_new_eprj2(path):
 
     merged = "\n".join(all_text)
 
-    # Step 3: 打包为临时 .epro2（进程退出时清理，避免残留堆积）
+    # Step 3: 打包为 .epro2（ZIP_STORED 省去二次 zlib 压缩/解压开销）
     stem = Path(path).stem
+    pj2 = {"title": stem}
+    if st_row:
+        try:
+            st = json.loads(st_row[0])
+            pj2["title"] = next(iter(st.get("boards", {})),
+                                {}).get("title", stem) \
+                if isinstance(st.get("boards", {}), dict) else stem
+        except Exception:
+            pass
+
+    if use_cache and cache_dir and cache_path:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            tmp_out = f"{cache_path}.{os.getpid()}.tmp"
+            with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_STORED) as zf:
+                zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
+                zf.writestr(stem + ".epru", merged)
+            os.replace(tmp_out, cache_path)
+            _prune_decrypt_cache(cache_dir)
+            return cache_path
+        except OSError:
+            pass
+
     tmpdir = tempfile.mkdtemp(prefix="lceda_decrypt_")
     atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
     outpath = os.path.join(tmpdir, stem + "_decrypted.epro2")
-    with zipfile.ZipFile(outpath, "w", zipfile.ZIP_DEFLATED) as zf:
-        pj2 = {"title": stem}
-        if st_row:
-            try:
-                st = json.loads(st_row[0])
-                pj2["title"] = next(iter(st.get("boards", {})),
-                                    {}).get("title", stem) \
-                    if isinstance(st.get("boards", {}), dict) else stem
-            except Exception:
-                pass
+    with zipfile.ZipFile(outpath, "w", zipfile.ZIP_STORED) as zf:
         zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
         zf.writestr(stem + ".epru", merged)
     return outpath
@@ -3226,12 +3278,23 @@ def cmd_components(db, args):
             if not c.get("designator"):
                 continue
             fr = _fmt_comp(c, dev)
+            # 多单元器件（如 U44 拆分为电源/逻辑两单元）：保留原 designator，
+            # 额外输出 part 字段区分单元，避免破坏与 bom/pcbsch/pinmap 的映射。
+            part = None
+            sym_u = symbol_of(db, c)
+            sp = db.symbol_pins(sym_u) if sym_u else None
+            if sp and len(sp.get("parts") or []) > 1:
+                part = _match_part(c.get("title") or "", sp["parts"])
             if args.json:
-                rows.append({"sheet": st, "schematic": d, **fr})
+                item = {"sheet": st, "schematic": d, **fr}
+                if part is not None:
+                    item["part"] = part
+                rows.append(item)
             else:
                 sym = fr["device_uuid"] or fr["symbol_uuid"] or ""
                 drec = dev.get(sym, ("", "", ""))
-                out(f"{fr['designator']}\t{fr['title']}\t{drec[0]}\t{drec[1]}\t{drec[2]}")
+                ptag = f"\t{part}" if part is not None else ""
+                out(f"{fr['designator']}\t{fr['title']}\t{drec[0]}\t{drec[1]}\t{drec[2]}{ptag}")
     if args.json:
         outj(rows)
 
@@ -4163,6 +4226,30 @@ def cmd_pinmap(db, args):
         db, sheet, page)
     dev = db.device_map()
 
+    # 预建点→引脚与导线→端点哈希索引，将 peers/wire_peers 从 O(P^2+P*W)
+    # 降为 O(P+W)（FPGA 大页含数百引脚+数百 PORT 时收益显著，结果逐字节一致）。
+    real_only = bool(getattr(args, "real_only", False))
+    synth_types = (18, 19, 22)
+    pt_to_pins = {}
+    for (odes, _ocid), plist in comp_pins.items():
+        for op in plist:
+            op_st = op.get("sym_type")
+            is_synth = op_st in synth_types
+            tag = f"{odes}.{op.get('key') or op['pin']}"
+            ent = (op, tag, is_synth)
+            pt1 = (round(op["x"], 1), round(op["y"], 1))
+            pt_to_pins.setdefault(pt1, []).append(ent)
+            if op.get("x2") is not None:
+                pt2 = (round(op["x2"], 1), round(op["y2"], 1))
+                if pt2 != pt1:
+                    pt_to_pins.setdefault(pt2, []).append(ent)
+    wid_to_pts = {}
+    for wid, segs in wires:
+        pts = wid_to_pts.setdefault(wid, set())
+        for x1, y1, x2, y2 in _norm_segs(segs):
+            pts.add((round(x1, 1), round(y1, 1)))
+            pts.add((round(x2, 1), round(y2, 1)))
+
     # 每个引脚 -> 最近 WIRE 端点（容差2）-> net + 同 wire 的其他引脚
     rows = []
     for c in sheet["components"]:
@@ -4173,6 +4260,10 @@ def cmd_pinmap(db, args):
             continue
         key = (des, c["cid"])
         if key not in comp_pins:
+            continue
+        sym_t = comp_pins[key][0].get("sym_type") if comp_pins[key] else None
+        # --real-only 仅过滤输出层（comp_pins 完整保留供 resolve_nets_by_domain）
+        if real_only and (not c.get("designator") or sym_t in synth_types):
             continue
         pinmap = []
         for p in comp_pins[key]:
@@ -4200,51 +4291,32 @@ def cmd_pinmap(db, args):
             # 同器件内引脚短接（如 ADN8834 数字 PID 的 IN2N–OUT2、堆叠的
             # PGND/EP 引脚）与多单元符号（AD7175 的 U600 多个 part 共用位号）
             # 都是真实连接，按 designator 排除会把它们显示成悬空。
-            peers = []
-            wire_peers = []
+            peers = set()
+            wire_peers = set()
             if hit_pt:
-                for (odes, ocid), plist in comp_pins.items():
-                    for op in plist:
-                        if op is p:
-                            continue
-                        cands = {(round(op["x"], 1), round(op["y"], 1))}
-                        if op.get("x2") is not None:
-                            cands.add((round(op["x2"], 1),
-                                       round(op["y2"], 1)))
-                        if hit_pt in cands:
-                            peers.append(f"{odes}.{op.get('key') or op['pin']}")
+                for op, tag, is_synth in pt_to_pins.get(hit_pt, ()):
+                    if op is p or (real_only and is_synth):
+                        continue
+                    peers.add(tag)
             if hit_wires:
                 wire_pts = set()
                 for wid in hit_wires:
-                    for w in wires:
-                        if w[0] == wid:
-                            for x1, y1, x2, y2 in _norm_segs(w[1]):
-                                wire_pts.add((round(x1, 1), round(y1, 1)))
-                                wire_pts.add((round(x2, 1), round(y2, 1)))
-                for (odes, ocid), plist in comp_pins.items():
-                    for op in plist:
-                        if op is p:
+                    wire_pts.update(wid_to_pts.get(wid, ()))
+                for wpt in wire_pts:
+                    for op, tag, is_synth in pt_to_pins.get(wpt, ()):
+                        if op is p or (real_only and is_synth):
                             continue
-                        cands = {(round(op["x"], 1), round(op["y"], 1))}
-                        if op.get("x2") is not None:
-                            cands.add((round(op["x2"], 1),
-                                       round(op["y2"], 1)))
-                        if cands & wire_pts:
-                            tag = f"{odes}.{op.get('key') or op['pin']}"
-                            if tag not in peers:
-                                wire_peers.append(tag)
+                        if tag not in peers:
+                            wire_peers.add(tag)
             pinmap.append({
                 "pin": p.get("key") or p["pin"], "number": p["number"],
                 "net": net_disp(net),
                 "nets": net_tokens(net),
                 "not_connected": bool(p.get("no_connect")),
                 "pin_type": p.get("pin_type"),
-                "peers": sorted(set(peers)),
-                "wire_peers": sorted(set(wire_peers))})
+                "peers": sorted(peers),
+                "wire_peers": sorted(wire_peers)})
         pinmap.sort(key=lambda x: natkey(x["number"] or ""))
-        sym_t = None
-        if comp_pins.get((des, c["cid"])):
-            sym_t = comp_pins[(des, c["cid"])][0].get("sym_type")
         rows.append({"designator": des, "symbol": _display_title(c, dev),
                      "symbol_type": sym_t, "dnp": _is_unpopulated(c),
                      "pins": pinmap})
@@ -4940,31 +5012,22 @@ def cmd_find(db_or_dbs, args):
 
 
 def cmd_netfind(db_or_dbs, args):
-    """全局同网络查询（引脚级）：网络名 -> 所有页的 (器件, 引脚)。
-    与立创EDA"网络高亮"等效——遍历全工程连通域解析，输出该网络的全部连接点。
+    """全局同网络查询（引脚级）：支持单个或批量网络名 -> 所有页的 (器件, 引脚)。
+    与立创EDA"网络高亮"等效——遍历全工程连通域解析（批量时仅建一次全工程
+    索引），输出该网络的全部连接点。
     同一物理网络可能有多个名字（导线 NET / 端口 Name 别名）：按别名组匹配，
     查任一名字都返回整组连接点，并在标题/JSON 标注同组名字。
     支持多工程（--eprj 多次）：每个工程独立查询，输出标注工程来源，不跨工程合并。
-    --json 输出结构化。"""
+    --json 输出结构化（单网络保持原列表结构；多网络返回 {results, not_found}）。"""
     dbs = db_or_dbs if isinstance(db_or_dbs, list) else [db_or_dbs]
     multi = len(dbs) > 1
-    results = []
-    for di, db in enumerate(dbs):
-        rows, names = _netfind_one(db, args.net)
-        for r in rows:
-            if multi:
-                r["eprj"] = di
-        results.append((di, names, rows))
-    rows_all = [r for _di, _n, rs in results for r in rs]
-    if not rows_all:
-        out(f"未找到网络: {args.net}")
-        sys.exit(2)
-    if args.json:
-        outj(_multi_json(dbs, rows_all) if multi else rows_all)
-        return
-    for di, names, rows in results:
-        if not rows:
-            continue
+    net_queries = args.net if isinstance(args.net, list) else [args.net]
+    batch = len(net_queries) > 1
+
+    # 每工程只扫描一次全工程连通域，供全部查询网络复用
+    per_db = [_netfind_many(db, net_queries) for db in dbs]
+
+    def _print_rows(di, names, rows):
         tag = f"工程{di} " if multi else ""
         out(f"== {tag}网络 {net_names_label(names)} ({len(rows)} 个连接点" +
             (", 多工程" if multi else "") + ") ==")
@@ -4986,15 +5049,69 @@ def cmd_netfind(db_or_dbs, args):
                 _hint += "]"
             out(f"    {r['designator']}.{r['pin']}{_hint}")
 
+    if not batch:
+        q = net_queries[0]
+        results = []
+        for di, m in enumerate(per_db):
+            rows, names = m[q]
+            if multi:
+                for r in rows:
+                    r["eprj"] = di
+            results.append((di, names, rows))
+        rows_all = [r for _di, _n, rs in results for r in rs]
+        if not rows_all:
+            out(f"未找到网络: {q}")
+            sys.exit(2)
+        if args.json:
+            outj(_multi_json(dbs, rows_all) if multi else rows_all)
+            return
+        for di, names, rows in results:
+            if rows:
+                _print_rows(di, names, rows)
+        return
 
-def _netfind_one(db, net_name):
-    """单工程网络查询。返回 ``(rows, alias_names)``。
+    # 批量模式：合并多工程结果，保留 not_found 列表；仅全部未命中才返回 2
+    by_q = {}
+    not_found = []
+    any_hit = False
+    for q in net_queries:
+        q_results = []
+        for di, m in enumerate(per_db):
+            rows, names = m[q]
+            if multi:
+                for r in rows:
+                    r["eprj"] = di
+            q_results.append((di, names, rows))
+        q_rows = [r for _di, _n, rs in q_results for r in rs]
+        by_q[q] = (q_results, q_rows)
+        if q_rows:
+            any_hit = True
+        else:
+            not_found.append(q)
+    if not any_hit:
+        out(f"未找到网络: {', '.join(net_queries)}")
+        sys.exit(2)
+    if args.json:
+        payload = {"results": {q: by_q[q][1] for q in net_queries},
+                   "not_found": not_found}
+        if multi:
+            payload = {"projects": [db.path for db in dbs], **payload}
+        outj(payload)
+        return
+    for q in net_queries:
+        q_results, q_rows = by_q[q]
+        if not q_rows:
+            out(f"未找到网络: {q}")
+            continue
+        for di, names, rows in q_results:
+            if rows:
+                _print_rows(di, names, rows)
 
-    先建全工程别名闭包，再按目标名所在组匹配——只按单个名字匹配会把
-    "同一根线两个名字"拆成互不包含的两份结果。
-    """
+
+def _netfind_many(db, net_names):
+    """单工程批量网络查询。一次构建全工程连通域与别名闭包，返回
+    ``{net_name: (rows, alias_names)}``。"""
     sn = db.schem_map()
-    target = net_name.upper()
     pages = []
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
@@ -5011,60 +5128,72 @@ def _netfind_one(db, net_name):
         pages.append((title, d, dom, comp_pins, wires, pt_wires))
     root_of, groups = build_alias_groups(
         v for _t, _d, dom, _cp, _ws, _pw in pages for v in dom.values())
-    hit_root = None
-    for name, root in root_of.items():
-        if name.upper() == target:
-            hit_root = root
-            break
-    if hit_root is None:
-        return [], []
-    names = groups.get(hit_root, [])
-    found = {}
+    upper_root = {name.upper(): root for name, root in root_of.items()}
+
+    # 预建每页位号引脚表（多网络查询共享）
+    page_pmaps = []
     for title, d, dom, cp, ws, pw in pages:
-        for (des, pin), net in dom.items():
-            if not net:
-                continue
-            if any(root_of.get(t, t) == hit_root for t in net_tokens(net)):
-                found.setdefault((title, d), []).append((des, pin))
-    rows = []
-    for title, d, dom, cp, ws, pw in pages:
-        key = (title, d)
-        if key not in found:
-            continue
-        # 该页每个位号的引脚表（两脚件 -> 另一脚，供"是否要继续追"提示）
         pmap = {}
         for (des, _cid), plist in cp.items():
             pmap.setdefault(des, []).extend(
                 (p.get("key") or p["pin"],
                  dom.get((des, p.get("key") or p["pin"]), ""), p)
                 for p in plist)
-        for des, pin in sorted(found[key], key=lambda x: (x[0], str(x[1]))):
-            r = {"sheet": title, "schematic": d,
-                 "designator": des, "pin": pin}
-            if len(names) > 1:
-                r["aliases"] = names
-            plist = pmap.get(des) or []
-            _pre = re.match(r"^[A-Z]+", des.upper())
-            _prefix = _pre.group(0) if _pre else ""
-            # 只对"串联类"两脚件提示（电阻/电感/磁珠/短接/二极管等）；
-            # 电容多为去耦，另一脚是 GND，提示只会造成噪声。
-            if len(plist) == 2 and _prefix != "C":
-                other = next((x for x in plist if x[0] != pin), None)
-                if other:
-                    opin, onet, pobj = other
-                    same_net = bool(onet) and any(
-                        root_of.get(t, t) == hit_root
-                        for t in net_tokens(onet))
-                    if not same_net:
-                        o = {"pin": opin,
-                             "net": net_disp(onet) if onet else ""}
-                        peers = _wire_peers_for_pin(pobj, cp, ws, pw) \
-                            if not onet else []
-                        if peers:
-                            o["wire_peers"] = peers
-                        r["other_side"] = o
-            rows.append(r)
-    return rows, names
+        page_pmaps.append(pmap)
+
+    out_map = {}
+    for net_name in net_names:
+        hit_root = upper_root.get(net_name.upper())
+        if hit_root is None:
+            out_map[net_name] = ([], [])
+            continue
+        names = groups.get(hit_root, [])
+        found = {}
+        for title, d, dom, cp, ws, pw in pages:
+            for (des, pin), net in dom.items():
+                if not net:
+                    continue
+                if any(root_of.get(t, t) == hit_root for t in net_tokens(net)):
+                    found.setdefault((title, d), []).append((des, pin))
+        rows = []
+        for idx, (title, d, dom, cp, ws, pw) in enumerate(pages):
+            key = (title, d)
+            if key not in found:
+                continue
+            pmap = page_pmaps[idx]
+            for des, pin in sorted(found[key], key=lambda x: (x[0], str(x[1]))):
+                r = {"sheet": title, "schematic": d,
+                     "designator": des, "pin": pin}
+                if len(names) > 1:
+                    r["aliases"] = names
+                plist = pmap.get(des) or []
+                _pre = re.match(r"^[A-Z]+", des.upper())
+                _prefix = _pre.group(0) if _pre else ""
+                # 只对"串联类"两脚件提示（电阻/电感/磁珠/短接/二极管等）；
+                # 电容多为去耦，另一脚是 GND，提示只会造成噪声。
+                if len(plist) == 2 and _prefix != "C":
+                    other = next((x for x in plist if x[0] != pin), None)
+                    if other:
+                        opin, onet, pobj = other
+                        same_net = bool(onet) and any(
+                            root_of.get(t, t) == hit_root
+                            for t in net_tokens(onet))
+                        if not same_net:
+                            o = {"pin": opin,
+                                 "net": net_disp(onet) if onet else ""}
+                            peers = _wire_peers_for_pin(pobj, cp, ws, pw) \
+                                if not onet else []
+                            if peers:
+                                o["wire_peers"] = peers
+                            r["other_side"] = o
+                rows.append(r)
+        out_map[net_name] = (rows, names)
+    return out_map
+
+
+def _netfind_one(db, net_name):
+    """单工程单网络查询（保留兼容接口）。"""
+    return _netfind_many(db, [net_name])[net_name]
 
 
 def cmd_link_check(dbs, args):
@@ -6628,6 +6757,8 @@ def main():
                     help="在线阅读模式 CDP 端口（默认 9222）")
     ap.add_argument("--cdp-window", default=None,
                     help="在线阅读模式下按窗口标题子串选择目标窗口")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="禁用新版加密 .eprj2 的本地解密缓存")
     ap.add_argument("--json", action="store_true",
                     help="结构化 JSON 输出（供脚本消费）")
     ap.add_argument("--json-report", action="store_true",
@@ -6669,6 +6800,8 @@ def main():
                    help="不做连通域网络名推断(仅原始网络名)")
     p.add_argument("--no-global", action="store_true",
                    help="别名只按本页合并(默认跨页全局合并，较慢)")
+    p.add_argument("--real-only", action="store_true",
+                   help="过滤内部合成节点(PORT*/SHORT*)，仅保留真实器件")
     p.set_defaults(fn=cmd_pinmap)
 
     p = sub.add_parser("pins", help="引脚级网络表(designator→网络,连通域精确方案)")
@@ -6680,8 +6813,8 @@ def main():
 
     sub.add_parser("netlist", help="跨页网络归并").set_defaults(fn=cmd_netlist)
 
-    p = sub.add_parser("netfind", help="全局同网络查询(引脚级)：网络名->所有页连接点")
-    p.add_argument("net")
+    p = sub.add_parser("netfind", help="全局同网络查询(引脚级)：网络名->所有页连接点(支持批量)")
+    p.add_argument("net", nargs="+", help="一个或多个网络名")
     p.set_defaults(fn=cmd_netfind)
 
     p = sub.add_parser("trace", help="链路追踪：从设计符沿网络BFS展开相连元件")
@@ -6794,10 +6927,14 @@ def main():
     def open_db(p):
         result = detect_backend(p)
         if result == "DECRYPT_NEW":
-            # 新版加密 .eprj2：解密 → 临时 .epro2 → Epro2DB
-            print(f"[lceda_reader] 检测到新版加密 .eprj2，正在解密...", file=sys.stderr)
-            decrypted_path = _decrypt_new_eprj2(p)
-            print(f"[lceda_reader] 解密完成 → {decrypted_path}",
+            # 新版加密 .eprj2：解密 → 缓存/临时 .epro2 → Epro2DB
+            if getattr(args, "no_cache", False):
+                print(f"[lceda_reader] 检测到新版加密 .eprj2，正在解密(已禁用缓存)...", file=sys.stderr)
+            else:
+                print(f"[lceda_reader] 检测到新版加密 .eprj2，检查缓存/解密...", file=sys.stderr)
+            decrypted_path = _decrypt_new_eprj2(
+                p, use_cache=not getattr(args, "no_cache", False))
+            print(f"[lceda_reader] 就绪 → {decrypted_path}",
                   file=sys.stderr)
             return Epro2DB(decrypted_path)
         print(f"[lceda_reader] 格式: {result.FORMAT_NAME} | 文件: {p}",
