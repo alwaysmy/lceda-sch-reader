@@ -3938,20 +3938,39 @@ def _cbb_symbol_map(db):
 
 def _resolve_cbb_target(db, sig, val):
     """--cbb-map / 符号映射值解析：支持 页uuid / 页显示标题 / 板名
-    （取其首页）；标题比较不区分大小写。"""
+    （仅唯一命中时返回，绝不向 stdout 打印错误，绝不在歧义时静默取首项）；
+    标题比较不区分大小写。"""
     if val in sig:
         return val
-    try:
-        u = resolve_page(db, val)
-    except SystemExit:
-        u = None
-    if u:
-        return u
     lv = str(val).lower()
+    # 1) 无副作用直接查 db.sheets()（不调 resolve_page，避免向 stdout 打印歧义错误）
+    exact_hits, prefix_hits = [], []
+    for u, title, sch, dt in db.sheets():
+        if dt != 1:
+            continue
+        if u == val:
+            return u
+        lt = str(title).lower()
+        if lt == lv:
+            exact_hits.append(u)
+        elif lt.startswith(lv + "::") or lt.endswith("::" + lv):
+            prefix_hits.append(u)
+    if len(exact_hits) == 1:
+        return exact_hits[0]
+    if len(exact_hits) > 1:
+        return None
+    if len(prefix_hits) == 1:
+        return prefix_hits[0]
+    if len(prefix_hits) > 1:
+        return None
+    # 2) 回退匹配 sig 标题（同样仅唯一命中时返回）
+    sig_hits = []
     for uuid, (_ports, _fp, title) in sig.items():
         lt = str(title).lower()
         if lt == lv or lt.startswith(lv + "::"):
-            return uuid
+            sig_hits.append(uuid)
+    if len(sig_hits) == 1:
+        return sig_hits[0]
     return None
 
 
@@ -4308,8 +4327,8 @@ def board_times(db):
                 owner_docs.setdefault(key, []).append(u)
         elif dt == "PCB":
             bu = meta.get("board") or ""
-            key = bu if bu in board_uuids else u
-            owner_docs.setdefault(key, []).append(u)
+            if bu in board_uuids:
+                owner_docs.setdefault(bu, []).append(u)
         elif dt == "BOARD":
             owner_docs.setdefault(u, []).append(u)
 
@@ -5239,7 +5258,8 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        bkey = _board_of(db, sch)
+        _bk = _board_of(db, sch)
+        bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
         page_doms.append((bkey, title, dom))
         for c in sheet["components"]:
             if c.get("designator"):
@@ -5367,11 +5387,12 @@ def _trace_multi(dbs, args):
                 continue
             comp_pins, wires, pt_wires, endp = pinc
             dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-            bkey = _board_of(db, sch)
+            _bk = _board_of(db, sch)
+            bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
             page_doms.append((bkey, title, dom))
             for c in sheet["components"]:
                 if c.get("designator"):
-                    des_locs.setdefault(c["designator"].upper(), []).append((title, sch))
+                    des_locs.setdefault(c["designator"].upper(), []).append((title, sch, bkey))
         by_board = {}
         for bkey, title, dom in page_doms:
             by_board.setdefault(bkey, []).append((title, dom))
@@ -5430,33 +5451,35 @@ def _trace_multi(dbs, args):
             out("--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引:设计符）")
             return
 
-    # 3) BFS：全局 des 集合（前缀工程索引避免跨工程误合并）
-    def gkey(di, des):
-        return (di, des)
+    # 3) BFS：节点以 (di, bkey, des) 为键，避免跨工程及同工程跨板串跳
+    def gkey(di, bkey, des):
+        return (di, bkey, des)
 
     start = args.designator.upper()
-    starts = []
-    for di, p in enumerate(per):
-        if start in p["des_locs"]:
-            starts.append(di)
-    if not starts:
+    start_nodes = sorted({
+        gkey(di, bkey, start)
+        for di, p in enumerate(per)
+        for _t, _s, bkey in p["des_locs"].get(start, [])
+    })
+    if not start_nodes:
         out(f"未找到 {args.designator}")
         sys.exit(2)
 
-    visited = {gkey(di, start) for di in starts}
+    visited = set(start_nodes)
     visited_net = set()
-    frontier = [(gkey(di, start), 0) for di in starts]
-    hops = {gkey(di, start): 0 for di in starts}
+    frontier = [(n, 0) for n in start_nodes]
+    hops = {n: 0 for n in start_nodes}
     edges = []   # (net, from, to)
 
     while frontier:
-        (di, cur), hop = frontier.pop(0)
+        (di, cur_b, cur), hop = frontier.pop(0)
         if hop >= args.depth:
             continue
         p = per[di]
         cur_nets = set()
-        for sheet_title, sch in p["des_locs"].get(cur, []):
-            bkey = _board_of(dbs[di], sch)
+        for sheet_title, _sch, bkey in p["des_locs"].get(cur, []):
+            if bkey != cur_b:
+                continue
             for nm, e in p["net_index"].items():
                 if (bkey, sheet_title) in e and cur in e[(bkey, sheet_title)]:
                     cur_nets.add(nm)
@@ -5469,9 +5492,9 @@ def _trace_multi(dbs, args):
                     for t in p["groups"].get(nm, [nm[1]])):
                 continue
             visited_net.add(nk)
-            for (_nb, sheet_title), des_set in p["net_index"][nm].items():
+            for (nb, _sheet_title), des_set in p["net_index"][nm].items():
                 for nxt in sorted(des_set):
-                    k = gkey(di, nxt)
+                    k = gkey(di, nb, nxt)
                     if k in visited:
                         continue
                     visited.add(k)
@@ -5489,10 +5512,11 @@ def _trace_multi(dbs, args):
                 src_des, dst_des = des_b, des_a
             else:
                 continue
-            # 查源侧连接器所在网络 -> 桥到目标侧同网络
+            # 查当前所在板（cur_b）源侧连接器所在网络 -> 桥到目标侧同网络
             b_net = set()
-            for sheet_title, sch in per[src_i]["des_locs"].get(src_des, []):
-                bkey = _board_of(dbs[src_i], sch)
+            for sheet_title, _sch, bkey in per[src_i]["des_locs"].get(src_des, []):
+                if bkey != cur_b:
+                    continue
                 for nm, e in per[src_i]["net_index"].items():
                     if (bkey, sheet_title) in e and src_des in e[(bkey, sheet_title)]:
                         b_net.add(nm)
@@ -5500,8 +5524,7 @@ def _trace_multi(dbs, args):
                 src_names = set(per[src_i]["groups"].get(nm, [nm[1]]))
                 # 连接器桥只导通同名网络（引脚对齐：TEMP_IN_SCLK<->TEMP_IN_SCLK）；
                 # 有别名时按"组内名字有交集"判断。
-                for sheet_title, sch in per[dst_i]["des_locs"].get(dst_des, []):
-                    bkey2 = _board_of(dbs[dst_i], sch)
+                for sheet_title, _sch, bkey2 in per[dst_i]["des_locs"].get(dst_des, []):
                     for nm2, e in per[dst_i]["net_index"].items():
                         if not (set(per[dst_i]["groups"].get(nm2, [nm2[1]]))
                                 & src_names):
@@ -5515,9 +5538,9 @@ def _trace_multi(dbs, args):
                                     for t in per[dst_i]["groups"].get(nm2, [nm2[1]])):
                                 continue
                             visited_net.add(nk)
-                            for st2, ds2 in e.items():
+                            for (nb2, _st2), ds2 in e.items():
                                 for nxt in sorted(ds2):
-                                    k = gkey(dst_i, nxt)
+                                    k = gkey(dst_i, nb2, nxt)
                                     if k in visited:
                                         continue
                                     visited.add(k)
@@ -5531,8 +5554,12 @@ def _trace_multi(dbs, args):
                                          f"工程{src_i}:{src_des}", f"{nxt}"))
                                     frontier.append((k, hop + 1))
 
-    rows = [{"designator": d, "eprj": di, "hops": hops[(di, d)]}
-            for (di, d) in sorted(visited, key=lambda x: (hops[x], x[1]))]
+    des_min_hop = {}
+    for (di, _b, d), h in hops.items():
+        if (di, d) not in des_min_hop or h < des_min_hop[(di, d)]:
+            des_min_hop[(di, d)] = h
+    rows = [{"designator": d, "eprj": di, "hops": des_min_hop[(di, d)]}
+            for (di, d) in sorted(des_min_hop, key=lambda x: (des_min_hop[x], x[1]))]
     if args.json:
         outj(_multi_json(dbs, rows))
         return
