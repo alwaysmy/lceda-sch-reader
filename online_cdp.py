@@ -173,8 +173,12 @@ class _CdpSession:
 
 
 def _parse_client_version(title):
-    m = re.search(r"V(\d+\.\d+(?:\.\d+)*)", title or "", re.IGNORECASE)
-    return m.group(1) if m else None
+    s = title or ""
+    m = re.search(r"-\s*V(\d+\.\d+(?:\.\d+)*)\s*$", s, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    matches = re.findall(r"\bV(\d+\.\d+(?:\.\d+)*)\b", s, re.IGNORECASE)
+    return matches[-1] if matches else None
 
 
 def probe_runtime_and_warn(sess, stream=sys.stderr):
@@ -250,6 +254,61 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
     log_stream = open(os.devnull, "w") if quiet else sys.stderr
     sess = _CdpSession(port=port, window=window)
     try:
+        # 优先走官方公开 API：sys_FileManager.getProjectFile（纯在线模式，零未公开内部对象，
+        # 保留原始大小写页名、真实编辑时间戳/作者与完整 PCB 文档）
+        if not local_eprj:
+            try:
+                off = sess.eval_await("""(async function(){
+                  if (typeof _EXTAPI_ROOT_ === 'undefined' || !_EXTAPI_ROOT_.sys_FileManager ||
+                      typeof _EXTAPI_ROOT_.sys_FileManager.getProjectFile !== 'function') {
+                    return null;
+                  }
+                  const info = await _EXTAPI_ROOT_.dmt_Project.getCurrentProjectInfo();
+                  if (!info) return null;
+                  const stem = (info.friendlyName || info.name || 'online_project');
+                  const f = await _EXTAPI_ROOT_.sys_FileManager.getProjectFile(stem, '', 'epro2');
+                  if (!f || !f.arrayBuffer) return null;
+                  const ab = await f.arrayBuffer();
+                  const u8 = new Uint8Array(ab);
+                  let bin = '';
+                  const chunk = 0x8000;
+                  for (let i = 0; i < u8.length; i += chunk) {
+                    bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+                  }
+                  return {
+                    title: stem,
+                    docTitle: document.title || '',
+                    size: u8.length,
+                    b64: btoa(bin)
+                  };
+                })()""", timeout=180)
+                if off and off.get("b64"):
+                    stem = re.sub(r'[\\/:*?"<>|]+', "_", off.get("title") or "online_project").strip() or "online_project"
+                    if not out_path:
+                        fd, out_path = tempfile.mkstemp(prefix=f"lceda_online_{stem}_", suffix=".epro2")
+                        os.close(fd)
+                    raw_bytes = base64.b64decode(off["b64"])
+                    with open(out_path, "wb") as fp:
+                        fp.write(raw_bytes)
+                    ver = _parse_client_version(off.get("docTitle") or sess.target.get("title") or "")
+                    audit = {
+                        "method": "official_getProjectFile",
+                        "clientVersion": ver,
+                        "tested": bool(ver and any(ver.startswith(p) for p in TESTED_VERSION_PREFIXES)),
+                        "bytes": len(raw_bytes),
+                        "warnings": [],
+                    }
+                    print(
+                        f"[lceda_online_cdp] 官方 API 导出完成: {stem} ({len(raw_bytes)} B) -> {out_path}",
+                        file=log_stream,
+                    )
+                    return out_path, audit
+            except Exception as e:
+                print(
+                    f"[lceda_online_cdp] 注意: 官方 sys_FileManager.getProjectFile 失败（{e}），回退内部缓存抓取",
+                    file=log_stream,
+                )
+
         audit = probe_runtime_and_warn(sess, stream=log_stream)
         probes = audit["probes"]
 
@@ -423,6 +482,11 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
             if not meta:
                 s_info = st["sheets"].get(su, {})
                 meta = {"title": s_info.get("title") or su, "parent": s_info.get("parent") or ""}
+            else:
+                # sheetCache 中 title 有时为小写，优先用 dmt_Project 原始大小写标题
+                s_title = st["sheets"].get(su, {}).get("title")
+                if s_title and str(meta.get("title", "")).lower() == str(s_title).lower():
+                    meta["title"] = s_title
             add_doc(su, "SCH_PAGE", meta, content=txt)
 
         # 3. SYMBOL 实抓（受探针保护）

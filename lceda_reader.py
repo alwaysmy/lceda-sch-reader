@@ -5096,6 +5096,23 @@ def is_power_net(name):
     return False
 
 
+def _parse_link_side(side):
+    """解析 --link 单侧端点：
+    - `工程索引:设计符`          -> ("proj", int, None, DES)
+    - `工程索引:板名:设计符`      -> ("proj", int, board_name, DES)
+    - `板名:设计符`              -> ("board", board_name, None, DES)
+    """
+    parts = [x.strip() for x in side.strip().split(":")]
+    if len(parts) == 2 and parts[0] and re.fullmatch(r"[A-Za-z0-9_]+", parts[1]):
+        if parts[0].isdigit():
+            return ("proj", int(parts[0]), None, parts[1].upper())
+        return ("board", parts[0], None, parts[1].upper())
+    if (len(parts) == 3 and parts[0].isdigit() and parts[1]
+            and re.fullmatch(r"[A-Za-z0-9_]+", parts[2])):
+        return ("proj", int(parts[0]), parts[1], parts[2].upper())
+    return None
+
+
 def _collect_board_bridges(args, len_dbs):
     """解析 --link 里的「板名:设计符」写法（同工程跨板桥）。
 
@@ -5106,22 +5123,26 @@ def _collect_board_bridges(args, len_dbs):
     if not getattr(args, "link", None):
         return board_bridges, None
     for spec in args.link:
-        m = re.match(r"\s*(.+?):([A-Za-z0-9_]+)\s*<->\s*(.+?):([A-Za-z0-9_]+)\s*$",
-                     spec)
-        if not m:
+        if "<->" not in spec:
             return board_bridges, (
                 f"--link 格式无效: {spec}\n"
-                f"  跨工程:     0:H2<->1:H2\n"
+                f"  跨工程:     0:H2<->1:H2 或 0:主板:H2<->1:子板:H2\n"
                 f"  同工程跨板: <板名>:H2<-><板名>:H2")
-        a_l, des_a, a_r, des_b = m.group(1), m.group(2).upper(), m.group(3), m.group(4).upper()
-        if a_l.isdigit() and a_r.isdigit():
-            continue                      # 跨工程写法，由 _trace_multi 处理
-        if a_l.isdigit() != a_r.isdigit():
+        left_s, right_s = spec.split("<->", 1)
+        pl, pr = _parse_link_side(left_s), _parse_link_side(right_s)
+        if not pl or not pr:
+            return board_bridges, (
+                f"--link 格式无效: {spec}\n"
+                f"  跨工程:     0:H2<->1:H2 或 0:主板:H2<->1:子板:H2\n"
+                f"  同工程跨板: <板名>:H2<-><板名>:H2")
+        if pl[0] != pr[0]:
             return board_bridges, f"--link 不能混用工程索引与板名: {spec}"
-        board_bridges.append((a_l, des_a, a_r, des_b))
+        if pl[0] == "proj":
+            continue                      # 跨工程写法，由 _trace_multi 处理
+        board_bridges.append((pl[1], pl[3], pr[1], pr[3]))
     if board_bridges and len_dbs != 1:
         return board_bridges, (
-            "--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引:设计符）")
+            "--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引[:板名]:设计符）")
     return board_bridges, None
 
 
@@ -5421,34 +5442,41 @@ def _trace_multi(dbs, args):
                     "sn": db.schem_map(), "groups": groups,
                     "counts": counts})
 
-    # 2) --link 解析连接器对。两种写法：
-    #      「工程索引:设计符 <-> 工程索引:设计符」  跨工程（原有）
-    #      「板名:设计符     <-> 板名:设计符」      同工程跨板（2026-11-12 新增）
-    #    以「左边是纯数字」区分：数字 = 工程索引，否则 = 板名。
-    bridges = []        # (di_a, des_a, di_b, des_b)  跨工程
-    board_bridges = []  # (board_a, des_a, board_b, des_b)  同工程跨板
+    # 2) --link 解析连接器对。三种写法：
+    #      「工程索引:设计符 <-> 工程索引:设计符」             跨工程（向后兼容）
+    #      「工程索引:板名:设计符 <-> 工程索引:板名:设计符」   跨工程指定板（两端可混用）
+    #      「板名:设计符     <-> 板名:设计符」                 同工程跨板
+    #    以「首段是纯数字」区分跨工程 vs 同工程跨板。
+    bridges = []        # (di_a, board_a_or_None, des_a, di_b, board_b_or_None, des_b)
+    board_bridges = []  # (board_a, des_a, board_b, des_b)
     if args.link:
         for spec in args.link:
-            m = re.match(r"\s*(.+?):([A-Za-z0-9_]+)\s*<->\s*(.+?):([A-Za-z0-9_]+)\s*$", spec)
-            if not m:
+            if "<->" not in spec:
                 out(f"--link 格式无效: {spec}\n"
-                    f"  跨工程: 0:H2<->1:H2\n"
+                    f"  跨工程: 0:H2<->1:H2 或 0:主板:H2<->1:子板:H2\n"
                     f"  同工程跨板: <板名>:H2<-><板名>:H2")
                 return
-            a_l, des_a, a_r, des_b = m.group(1), m.group(2).upper(), m.group(3), m.group(4).upper()
-            if a_l.isdigit() and a_r.isdigit():
-                di_a, di_b = int(a_l), int(a_r)
+            left_s, right_s = spec.split("<->", 1)
+            pl, pr = _parse_link_side(left_s), _parse_link_side(right_s)
+            if not pl or not pr:
+                out(f"--link 格式无效: {spec}\n"
+                    f"  跨工程: 0:H2<->1:H2 或 0:主板:H2<->1:子板:H2\n"
+                    f"  同工程跨板: <板名>:H2<-><板名>:H2")
+                return
+            if pl[0] != pr[0]:
+                out(f"--link 不能混用工程索引与板名: {spec}")
+                return
+            if pl[0] == "proj":
+                di_a, ba, des_a = pl[1], pl[2], pl[3]
+                di_b, bb, des_b = pr[1], pr[2], pr[3]
                 if di_a >= len(dbs) or di_b >= len(dbs):
                     out(f"--link 工程索引越界: {spec}（本命令共 {len(dbs)} 个工程）")
                     return
-                bridges.append((di_a, des_a, di_b, des_b))
+                bridges.append((di_a, ba, des_a, di_b, bb, des_b))
             else:
-                if a_l.isdigit() != a_r.isdigit():
-                    out(f"--link 不能混用工程索引与板名: {spec}")
-                    return
-                board_bridges.append((a_l, des_a, a_r, des_b))
+                board_bridges.append((pl[1], pl[3], pr[1], pr[3]))
         if board_bridges and len(dbs) != 1:
-            out("--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引:设计符）")
+            out("--link 板名写法仅用于单个工程（多个 --eprj 时请用 工程索引[:板名]:设计符）")
             return
 
     # 3) BFS：节点以 (di, bkey, des) 为键，避免跨工程及同工程跨板串跳
@@ -5502,15 +5530,34 @@ def _trace_multi(dbs, args):
                     _lbl = net_names_label(p["groups"].get(nm, [nm[1]]))
                     edges.append((f"工程{di}:{_lbl}", f"{cur}", f"{nxt}"))
                     frontier.append((k, hop + 1))
-        # 跨工程桥（双向：当前侧可能是 des_a 或 des_b，--link 写法两种都支持）
-        for (di_a, des_a, di_b, des_b) in bridges:
+        # 跨工程桥（双向：当前侧可能是 des_a 或 des_b；支持可选板名限定）
+        def _sn_names(sn, key):
+            v = sn.get(key)
+            if isinstance(v, (tuple, list)):
+                return [str(x) for x in v if x]
+            return [str(v)] if v else []
+
+        def _match_board(pi, board_spec, sch, bkey):
+            if not board_spec:
+                return True
+            bs = board_spec.lower()
+            sn = per[pi]["sn"]
+            cands = [str(bkey), str(sch)] + _sn_names(sn, sch) + _sn_names(sn, bkey)
+            return any(c.lower() == bs for c in cands if c)
+
+        for (di_a, ba, des_a, di_b, bb, des_b) in bridges:
             if di == di_a and cur == des_a:
-                src_i, dst_i = di_a, di_b
-                src_des, dst_des = des_a, des_b
+                src_i, src_b_spec, src_des = di_a, ba, des_a
+                dst_i, dst_b_spec, dst_des = di_b, bb, des_b
             elif di == di_b and cur == des_b:
-                src_i, dst_i = di_b, di_a
-                src_des, dst_des = des_b, des_a
+                src_i, src_b_spec, src_des = di_b, bb, des_b
+                dst_i, dst_b_spec, dst_des = di_a, ba, des_a
             else:
+                continue
+            if src_b_spec and not any(
+                bkey == cur_b and _match_board(src_i, src_b_spec, _sch, bkey)
+                for _st, _sch, bkey in per[src_i]["des_locs"].get(src_des, [])
+            ):
                 continue
             # 查当前所在板（cur_b）源侧连接器所在网络 -> 桥到目标侧同网络
             b_net = set()
@@ -5520,11 +5567,28 @@ def _trace_multi(dbs, args):
                 for nm, e in per[src_i]["net_index"].items():
                     if (bkey, sheet_title) in e and src_des in e[(bkey, sheet_title)]:
                         b_net.add(nm)
+            dst_locs = [
+                (st, sc, bk) for st, sc, bk in per[dst_i]["des_locs"].get(dst_des, [])
+                if _match_board(dst_i, dst_b_spec, sc, bk)
+            ]
+            if not dst_b_spec:
+                dst_boards = sorted({bk for _st, _sc, bk in dst_locs})
+                if len(dst_boards) > 1:
+                    wk = ("trace_link_ambig", dst_i, dst_des, tuple(dst_boards))
+                    if wk not in _WARN_ONCE:
+                        _WARN_ONCE.add(wk)
+                        sn_d = per[dst_i]["sn"]
+                        bnames = [(_sn_names(sn_d, b) or [b])[0] for b in dst_boards]
+                        print(
+                            f"[lceda_reader] 警告: --link 目标 {dst_i}:{dst_des} 在工程{dst_i} 命中多个板 "
+                            f"{bnames}，已按全部板展开；可用 {dst_i}:<板名>:{dst_des} 精确限定",
+                            file=sys.stderr,
+                        )
             for nm in b_net:
                 src_names = set(per[src_i]["groups"].get(nm, [nm[1]]))
                 # 连接器桥只导通同名网络（引脚对齐：TEMP_IN_SCLK<->TEMP_IN_SCLK）；
                 # 有别名时按"组内名字有交集"判断。
-                for sheet_title, _sch, bkey2 in per[dst_i]["des_locs"].get(dst_des, []):
+                for sheet_title, _sch, bkey2 in dst_locs:
                     for nm2, e in per[dst_i]["net_index"].items():
                         if not (set(per[dst_i]["groups"].get(nm2, [nm2[1]]))
                                 & src_names):
