@@ -146,27 +146,32 @@ class _CdpSession:
     def eval_await(self, expr, timeout=120):
         self._tid += 1
         tid = self._tid
-        self.ws.send_json({
-            "id": tid,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": expr,
-                "returnByValue": True,
-                "awaitPromise": True,
-            },
-        })
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            msg = json.loads(self.ws.recv_text())
-            if msg.get("id") == tid:
-                r = msg.get("result", {})
-                if "exceptionDetails" in r:
-                    raise OnlineCdpError(
-                        "JS 异常: "
-                        + json.dumps(r["exceptionDetails"], ensure_ascii=False)[:300]
-                    )
-                return r.get("result", {}).get("value")
-        raise OnlineCdpError(f"CDP evaluate 超时 ({timeout}s)")
+        old_to = self.ws.sock.gettimeout()
+        self.ws.sock.settimeout(timeout)
+        try:
+            self.ws.send_json({
+                "id": tid,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": expr,
+                    "returnByValue": True,
+                    "awaitPromise": True,
+                },
+            })
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                msg = json.loads(self.ws.recv_text())
+                if msg.get("id") == tid:
+                    r = msg.get("result", {})
+                    if "exceptionDetails" in r:
+                        raise OnlineCdpError(
+                            "JS 异常: "
+                            + json.dumps(r["exceptionDetails"], ensure_ascii=False)[:300]
+                        )
+                    return r.get("result", {}).get("value")
+            raise OnlineCdpError(f"CDP evaluate 超时 ({timeout}s)")
+        finally:
+            self.ws.sock.settimeout(old_to)
 
     def close(self):
         self.ws.close()
@@ -295,7 +300,9 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
                         "method": "official_getProjectFile",
                         "clientVersion": ver,
                         "tested": bool(ver and any(ver.startswith(p) for p in TESTED_VERSION_PREFIXES)),
+                        "testedPrefixes": list(TESTED_VERSION_PREFIXES),
                         "bytes": len(raw_bytes),
+                        "counts": {"bytes": len(raw_bytes)},
                         "warnings": [],
                     }
                     print(
@@ -303,6 +310,10 @@ def export_online_epro2(out_path=None, port=9222, window=None, local_eprj=None, 
                         file=log_stream,
                     )
                     return out_path, audit
+                print(
+                    "[lceda_online_cdp] 注意: 官方 sys_FileManager.getProjectFile 返回空，回退内部缓存抓取",
+                    file=log_stream,
+                )
             except Exception as e:
                 print(
                     f"[lceda_online_cdp] 注意: 官方 sys_FileManager.getProjectFile 失败（{e}），回退内部缓存抓取",
