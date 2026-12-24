@@ -770,33 +770,140 @@ class LcedaDB(SchemaBackend):
                  name_map.get(du, ("", "", ""))[1] or du, "url": v}
                 for v, du in raw]
 
+    def _load_structure_json(self):
+        """读取旧版 .eprj2 的板层级元数据：优先 project_structures.structure
+        （按活动 branch_uuid 与最新 ticket/id 选取），其次回退 projects.boards。"""
+        tbls = {r[0] for r in self.cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        branch_uuid = None
+        proj_boards = None
+        if "projects" in tbls:
+            cols = {r[1] for r in self.cur.execute("PRAGMA table_info(projects)")}
+            sel = []
+            if "branch_uuid" in cols:
+                sel.append("branch_uuid")
+            if "boards" in cols:
+                sel.append("boards")
+            if sel:
+                row = self.cur.execute(
+                    f"SELECT {', '.join(sel)} FROM projects LIMIT 1"
+                ).fetchone()
+                if row:
+                    m = dict(zip(sel, row))
+                    branch_uuid = m.get("branch_uuid")
+                    if m.get("boards"):
+                        try:
+                            pb = json.loads(m["boards"])
+                            if isinstance(pb, list) and pb:
+                                proj_boards = pb
+                        except Exception:
+                            pass
+        if "project_structures" in tbls:
+            row = None
+            if branch_uuid:
+                row = self.cur.execute(
+                    "SELECT structure FROM project_structures "
+                    "WHERE branch_uuid=? ORDER BY ticket DESC, id DESC LIMIT 1",
+                    (branch_uuid,),
+                ).fetchone()
+            if not row:
+                row = self.cur.execute(
+                    "SELECT structure FROM project_structures "
+                    "ORDER BY ticket DESC, id DESC LIMIT 1"
+                ).fetchone()
+            if row and row[0]:
+                try:
+                    st = json.loads(row[0])
+                    if isinstance(st, dict) and st.get("boards"):
+                        return st, proj_boards
+                except Exception:
+                    pass
+        return None, proj_boards
+
     def hierarchy(self):
-        """旧版 .eprj2 无板层数据（boards 表空、PCB 无关联字段）——
-        如实呈现：全部原理图（含页）与 PCB 归入 free。"""
+        """旧版 .eprj2 板层级：从 project_structures.structure（回退
+        projects.boards）构建 boards -> {schematics(pages), pcbs}，
+        未归属任何板的原理图/PCB 归入 free；无板层表时退回全 free。"""
         pages_by_sch = {}
         sch_order = []
-        seen = set()
+        seen_sch = set()
         sn = self.schem_map()
         for u, t, s, dt in self.sheets():
-            if s not in seen:
-                seen.add(s)
+            if dt != 1:
+                continue
+            if s not in seen_sch:
+                seen_sch.add(s)
                 disp = sn.get(s, (s, s))
                 sch_order.append({"uuid": s,
                                   "title": disp[0] or disp[1] or s,
                                   "pages": []})
-            if dt == 1:
-                pages_by_sch.setdefault(s, []).append(
-                    {"uuid": u, "title": t})
+            pages_by_sch.setdefault(s, []).append({"uuid": u, "title": t})
+        sch_by_uuid = {}
         for ent in sch_order:
             ent["pages"] = pages_by_sch.get(ent["uuid"], [])
-        pcbs = [{"uuid": u, "title": (t or u)}
-                for u, t in self.cur.execute(
-                    "SELECT uuid, display_title FROM documents "
-                    "WHERE docType=3")]
+            sch_by_uuid[ent["uuid"]] = ent
+        pcb_by_uuid = {
+            u: {"uuid": u, "title": (t or u)}
+            for u, t in self.cur.execute(
+                "SELECT uuid, display_title FROM documents WHERE docType=3"
+            )
+        }
+
+        st, proj_boards = self._load_structure_json()
+        boards_out = []
+        claimed_sch = set()
+        claimed_pcb = set()
+
+        if st and isinstance(st.get("boards"), dict):
+            st_boards = sorted(
+                st["boards"].values(),
+                key=lambda b: (b.get("zIndex") or 0, b.get("title") or ""),
+            )
+            st_schs = st.get("schematics") or {}
+            st_pcbs = st.get("pcbs") or {}
+            for b in st_boards:
+                bu = b.get("uuid") or ""
+                bt = b.get("title") or bu
+                bl_sch = []
+                for su, sm in st_schs.items():
+                    if sm.get("board") == bu and su in sch_by_uuid:
+                        bl_sch.append(sch_by_uuid[su])
+                        claimed_sch.add(su)
+                bl_pcb = []
+                for pu, pm in st_pcbs.items():
+                    if pm.get("board") == bu and pu in pcb_by_uuid:
+                        bl_pcb.append(pcb_by_uuid[pu])
+                        claimed_pcb.add(pu)
+                boards_out.append({
+                    "uuid": bu, "title": bt,
+                    "schematics": bl_sch, "pcbs": bl_pcb,
+                })
+        elif proj_boards:
+            for idx, pb in enumerate(proj_boards):
+                bt = pb.get("name") or f"Board{idx + 1}"
+                su = pb.get("sch") or ""
+                pu = pb.get("pcb") or ""
+                bl_sch = []
+                if su and su in sch_by_uuid:
+                    bl_sch.append(sch_by_uuid[su])
+                    claimed_sch.add(su)
+                bl_pcb = []
+                if pu and pu in pcb_by_uuid:
+                    bl_pcb.append(pcb_by_uuid[pu])
+                    claimed_pcb.add(pu)
+                boards_out.append({
+                    "uuid": pb.get("uuid") or su or f"board_{idx}",
+                    "title": bt,
+                    "schematics": bl_sch, "pcbs": bl_pcb,
+                })
+
+        free_sch = [e for e in sch_order if e["uuid"] not in claimed_sch]
+        free_pcb = [e for u, e in pcb_by_uuid.items() if u not in claimed_pcb]
         return {"project": self.project_name(),
-        "project_title": self.project_title(), "boards": [],
-                "free": {"schematics": sch_order, "pages": [],
-                         "pcbs": pcbs}}
+                "project_title": self.project_title(),
+                "boards": boards_out,
+                "free": {"schematics": free_sch, "pages": [],
+                         "pcbs": free_pcb}}
 
     def symbol_records(self, symbol_uuid):
         row = self.cur.execute(
@@ -1008,8 +1115,12 @@ class EproDB(SchemaBackend):
                 bad += 1
                 continue
             if isinstance(a, list) and len(a) > 2 and a[0] == "COMPONENT":
-                a = list(a)
-                a[2] = ""
+                # .epro 的 COMPONENT a[2] 多数是真实 PART 名（如 OPA2189ID.2），
+                # 仅图框/特殊符号为 16/32 位 hex 符号 uuid；只清空裸 hex uuid，
+                # 保留 PART 名避免多单元器件丢失子单元信息。
+                if isinstance(a[2], str) and re.fullmatch(r"[0-9a-f]{16,32}", a[2], re.I):
+                    a = list(a)
+                    a[2] = ""
             elif isinstance(a, list) and len(a) > 2 and a[0] == "WIRE":
                 # B-P2：.epro 的 WIRE segs 是"平铺点链"（[[x1,y1,x2,y2,x3,y3,..]]），
                 # 与 V2 嵌套段表示不同——在**后端内**归一为嵌套段
@@ -1349,8 +1460,11 @@ class Epro2DB(SchemaBackend):
                            "editVersion": b.get("editVersion") or ""})
                 cur = (u, i, h.get("ticket", 0))
             elif t == "META" and b is not None and cur:
+                rank = (len(self._docs[cur[0]]["segs"]) - 1,
+                        h.get("ticket", 0))
                 old = self._meta.get(cur[0])
-                if not old or h.get("ticket", 0) >= old.get("_t", 0):
+                if not old or rank >= old.get("_r", (-1, -1)):
+                    b["_r"] = rank
                     b["_t"] = h.get("ticket", 0)
                     self._meta[cur[0]] = b
             elif t == "DELETE_DOC" and isinstance(b, dict) and cur:
@@ -1456,24 +1570,31 @@ class Epro2DB(SchemaBackend):
         return [(u, t, t) for u, t, _ in self._boards]
 
     def schem_map(self):
-        return {t: (t, t) for _, t, _ in self._boards}
+        m = {t: (t, t) for _, t, _ in self._boards}
+        board_uuids = {u for u, _, _ in self._boards}
+        # 游离 SCH（无有效 board uuid）也登记到 schem_map，避免命令层显示 "?"
+        # 且允许 --schematic 按游离 SCH 标题消歧选择页。
+        for u, s in self._schs.items():
+            if s.get("board") not in board_uuids:
+                st = s.get("title") or u
+                m.setdefault(st, (st, st))
+        return m
 
     def sheets(self, doc_type=1):
         sch_board = {u: s["board"] for u, s in self._schs.items()}
         board_title = {u: t for u, t, _ in self._boards}
-        # CBB 模板等 SCH 无 board 归属：以 SCH 标题（去 .sch 后缀）匹配
-        # 同名 BOARD，匹配不到则 SCH 标题自作为板名
-        board_titles = {t for _, t, _ in self._boards}
-        sch_fallback = {}
-        for u, s in self._schs.items():
-            if not s["board"]:
-                t = re.sub(r"\.sch.*$", "", s["title"] or "")
-                sch_fallback[u] = t if t in board_titles else (s["title"] or u)
+        # 权威归属仅为 SCH.META.board -> BOARD uuid；无有效 board 的游离 SCH
+        # 直接保留自身 SCH 标题，不再靠去 .sch* 后缀按标题猜板。
+        sch_free_label = {
+            u: (s.get("title") or u)
+            for u, s in self._schs.items()
+            if s.get("board") not in board_title
+        }
         rows = []
         for pu, p in self._pages.items():
             su = p["schematic"]
             bt = board_title.get(sch_board.get(su)) \
-                or sch_fallback.get(su) or "?"
+                or sch_free_label.get(su) or "?"
             rows.append((pu, f"{bt}::{p['title']}", bt, 1))
         rows.sort(key=lambda r: r[1])
         return rows
@@ -1782,17 +1903,14 @@ class Epro2DB(SchemaBackend):
         return self.pj2.get("title") or None
 
     def hierarchy(self):
-        """板 → {原理图(页), PCB}；游离判定：SCH 无 board 且标题匹配不到
-        同名 BOARD（CBB 模板按标题归板）；PCB META.board 为空 → 游离。"""
+        """板 → {原理图(页), PCB}；严格以 UUID 引用（SCH/PCB META.board）
+        为唯一权威归板依据，不按标题去 .sch* 后缀猜测；无有效 board 的
+        SCH/PCB 如实归入 free。"""
         board_uuid_title = {u: t for u, t, _ in self._boards}
-        board_titles = set(board_uuid_title.values())
         sch_of_board = {}
         free_sch = []
         for u, s in self._schs.items():
-            bt = board_uuid_title.get(s["board"])
-            if not bt:
-                t = re.sub(r"\.sch.*$", "", s["title"] or "")
-                bt = t if t in board_titles else None
+            bt = board_uuid_title.get(s.get("board"))
             entry = {"uuid": u, "title": s["title"] or u}
             if bt:
                 sch_of_board.setdefault(bt, []).append(
@@ -2624,8 +2742,20 @@ def _sniff_zip_backend(path):
     return None
 
 
-_DECRYPT_CACHE_VER = "v1"
+_DECRYPT_CACHE_VER = "v2"
 _DECRYPT_CACHE_MAX = 16
+
+
+def _is_valid_decrypt_cache(cache_path):
+    """校验缓存 .epro2 存在且含 project2.json 与至少一个 .epru 成员。"""
+    if not os.path.isfile(cache_path):
+        return False
+    try:
+        with zipfile.ZipFile(cache_path, "r") as zf:
+            names = set(zf.namelist())
+            return "project2.json" in names and any(n.endswith(".epru") for n in names)
+    except Exception:
+        return False
 
 
 def _decrypt_cache_path(path):
@@ -2674,7 +2804,7 @@ def _decrypt_new_eprj2(path, use_cache=True):
     if use_cache:
         try:
             cache_dir, cache_path = _decrypt_cache_path(path)
-            if os.path.isfile(cache_path) and zipfile.is_zipfile(cache_path):
+            if _is_valid_decrypt_cache(cache_path):
                 print(f"[lceda_reader] 命中解密缓存 → {cache_path}",
                       file=sys.stderr)
                 return cache_path
@@ -2726,9 +2856,39 @@ def _decrypt_new_eprj2(path, use_cache=True):
         print(f"[lceda_reader] 警告: 解密跳过空 blob {n_empty} 个、无密钥 "
               f"{n_nokey} 个，对应增量段丢失", file=sys.stderr)
 
-    # structure 树（明文 JSON）
-    st_row = conn.execute(
-        "SELECT structure FROM project_structures LIMIT 1").fetchone()
+    # 工程名与活动分支（projects.name 优先，不误把首块 CBB 板名当工程名）
+    proj_name = None
+    branch_uuid = None
+    try:
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
+        sel = [c for c in ("name", "branch_uuid") if c in pcols]
+        if sel:
+            prow = conn.execute(
+                f"SELECT {', '.join(sel)} FROM projects LIMIT 1"
+            ).fetchone()
+            if prow:
+                pm = dict(zip(sel, prow))
+                proj_name = pm.get("name") or None
+                branch_uuid = pm.get("branch_uuid") or None
+    except Exception:
+        pass
+
+    # structure 树（按活动 branch_uuid + 最新 ticket/id 选取）
+    st_row = None
+    try:
+        if branch_uuid:
+            st_row = conn.execute(
+                "SELECT structure FROM project_structures "
+                "WHERE branch_uuid=? ORDER BY ticket DESC, id DESC LIMIT 1",
+                (branch_uuid,),
+            ).fetchone()
+        if not st_row:
+            st_row = conn.execute(
+                "SELECT structure FROM project_structures "
+                "ORDER BY ticket DESC, id DESC LIMIT 1"
+            ).fetchone()
+    except Exception:
+        pass
     conn.close()
 
     if not all_text:
@@ -2738,15 +2898,7 @@ def _decrypt_new_eprj2(path, use_cache=True):
 
     # Step 3: 打包为 .epro2（ZIP_STORED 省去二次 zlib 压缩/解压开销）
     stem = Path(path).stem
-    pj2 = {"title": stem}
-    if st_row:
-        try:
-            st = json.loads(st_row[0])
-            pj2["title"] = next(iter(st.get("boards", {})),
-                                {}).get("title", stem) \
-                if isinstance(st.get("boards", {}), dict) else stem
-        except Exception:
-            pass
+    pj2 = {"title": proj_name or stem}
 
     if use_cache and cache_dir and cache_path:
         try:
@@ -5021,7 +5173,9 @@ def cmd_netfind(db_or_dbs, args):
     --json 输出结构化（单网络保持原列表结构；多网络返回 {results, not_found}）。"""
     dbs = db_or_dbs if isinstance(db_or_dbs, list) else [db_or_dbs]
     multi = len(dbs) > 1
-    net_queries = args.net if isinstance(args.net, list) else [args.net]
+    net_queries = list(dict.fromkeys(
+        args.net if isinstance(args.net, list) else [args.net]
+    ))
     batch = len(net_queries) > 1
 
     # 每工程只扫描一次全工程连通域，供全部查询网络复用
@@ -5088,16 +5242,18 @@ def cmd_netfind(db_or_dbs, args):
             any_hit = True
         else:
             not_found.append(q)
-    if not any_hit:
-        out(f"未找到网络: {', '.join(net_queries)}")
-        sys.exit(2)
     if args.json:
         payload = {"results": {q: by_q[q][1] for q in net_queries},
                    "not_found": not_found}
         if multi:
-            payload = {"projects": [db.path for db in dbs], **payload}
+            payload = {"projects": [str(db.path) for db in dbs], **payload}
         outj(payload)
+        if not any_hit:
+            sys.exit(2)
         return
+    if not any_hit:
+        out(f"未找到网络: {', '.join(net_queries)}")
+        sys.exit(2)
     for q in net_queries:
         q_results, q_rows = by_q[q]
         if not q_rows:
