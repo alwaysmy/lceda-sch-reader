@@ -6619,9 +6619,15 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
-    ap = argparse.ArgumentParser(description="立创EDA专业版 .eprj2 原理图读取工具")
+    ap = argparse.ArgumentParser(description="立创EDA专业版 .eprj2 / 在线工程 原理图读取工具")
     ap.add_argument("--eprj", action="append", default=None,
                     help="工程文件路径（.eprj2 SQLite 或 .epro ZIP），可多次(单工程或关联多工程)")
+    ap.add_argument("--cdp", action="store_true",
+                    help="在线阅读模式：直接通过 CDP 读取当前立创 EDA 打开的云端/在线工程（无需本地 .eprj2）")
+    ap.add_argument("--cdp-port", type=int, default=9222,
+                    help="在线阅读模式 CDP 端口（默认 9222）")
+    ap.add_argument("--cdp-window", default=None,
+                    help="在线阅读模式下按窗口标题子串选择目标窗口")
     ap.add_argument("--json", action="store_true",
                     help="结构化 JSON 输出（供脚本消费）")
     ap.add_argument("--json-report", action="store_true",
@@ -6765,13 +6771,25 @@ def main():
             ap.error("--json-report 不适用于 raw/render 或 review --netlist 文本导出")
         args.json = True
     _set_cbb_map(args.cbb_map)
-    if args.eprj:
+    if args.cdp:
+        import atexit
+        from online_cdp import export_online_epro2, OnlineCdpError
+        try:
+            tmp_epro2, _audit = export_online_epro2(
+                port=args.cdp_port, window=args.cdp_window
+            )
+        except OnlineCdpError as e:
+            out(f"在线模式连接/导出失败: {e}")
+            sys.exit(1)
+        atexit.register(lambda p=tmp_epro2: os.path.exists(p) and os.remove(p))
+        paths = [tmp_epro2]
+    elif args.eprj:
         paths = args.eprj
     else:
         p0 = find_eprj(None)
         paths = [p0] if p0 else []
     if not paths:
-        out("未找到 .eprj2，请用 --eprj 指定路径")
+        out("未找到 .eprj2，请用 --eprj 指定路径，或使用 --cdp 直接读取在线工程")
         sys.exit(1)
     def open_db(p):
         result = detect_backend(p)
