@@ -79,7 +79,7 @@ class SchemaBackend(ABC):
     - ``sheet_text``/``sheet_records`` 的实参一律为文档 uuid（同名页唯一键）；
     - 坐标统一为 V2 语义（Y 向下、0.01inch 或等效整数网格），格式差异
       （如 V3 的 Y 向上 mm 浮点）在后端内转换；
-    - 缓存槽（_dmap_cache/_cbb_sym_map/_cbb_sig/_cbb_dom_cache）由基类
+    - 缓存槽（_dmap_cache/_cbb_sym_map/_cbb_sig/_cbb_bn_map/_cbb_dom_cache）由基类
       初始化，通用函数可直接读写，禁止 getattr 动态贴属性。
     新增格式：继承本类实现全部 @abstractmethod，并在 detect_backend 登记
     内容特征即可，命令层零改动。"""
@@ -91,6 +91,7 @@ class SchemaBackend(ABC):
         self._dmap_cache = None
         self._cbb_sym_map = None
         self._cbb_sig = None
+        self._cbb_bn_map = None
         self._cbb_dom_cache = {}
         self.diagnostics = []    # 本次查询实际遇到的 CBB 引用/展开完整性问题
 
@@ -3833,17 +3834,21 @@ def _set_cbb_map(pairs):
 
 def _cbb_sig(db):
     """懒缓存：每页 -> (端口名集合, 内容指纹, 页标题)。
-    端口 = symbol_type 19 且无位号实例的 title；
+    端口 = symbol_type 19 且无位号实例的 attrs.Name（优先，V3 title 为 partId）或 title；
     内容指纹 = (位号, title, 器件型号) 排序元组——用语义身份而非 uuid，
-    使内容相同的副本页（如 _old 镜像，uuid 不同）归为等价。"""
+    使内容相同的副本页（如 _old 镜像，uuid 不同）归为等价。
+    同时懒缓存 db._cbb_bn_map（@Board Name 小写 -> [page_uuid]）供回退解析复用。"""
     sig = db._cbb_sig
     if sig is None:
         dmap = db.device_map()
         sig = {}
+        bn_map = {}
         for uuid, title, sch, dt in db.sheets():
             if dt != 1:
                 continue
             sh = parse_sheet(db, uuid)
+            if sh is None:
+                continue
             ports = set()
             fp = []
             for c in sh["components"]:
@@ -3851,12 +3856,18 @@ def _cbb_sig(db):
                 sp = db.symbol_pins(sym) if sym else None
                 st = sp.get("symbol_type") if sp else None
                 if st == 19 and not c.get("designator") and c.get("title"):
-                    ports.add(c["title"])
+                    # V3 .epro2 中 port 实例 title 为 partId，真实端口名在 attrs.Name
+                    nm = (c.get("attrs") or {}).get("Name") or c["title"]
+                    ports.add(nm)
                 du = c.get("device_uuid") or c.get("symbol_uuid") or ""
                 fp.append((c.get("designator") or "", c.get("title") or "",
                            dmap.get(du, ("", "", ""))[1] if du else ""))
             sig[uuid] = (frozenset(ports), tuple(sorted(fp)), title)
+            bn = (sh["attrs"].get("@Board Name") or "").strip().lower()
+            if bn:
+                bn_map.setdefault(bn, []).append(uuid)
         db._cbb_sig = sig
+        db._cbb_bn_map = bn_map
     return sig
 
 
@@ -3936,13 +3947,13 @@ def _cbb_symbol_map(db):
     return m
 
 
-def _resolve_cbb_target(db, sig, val):
+def _resolve_cbb_target(db, sig, val, pin_names=None):
     """--cbb-map / 符号映射值解析：支持 页uuid / 页显示标题 / 板名
     （仅唯一命中时返回，绝不向 stdout 打印错误，绝不在歧义时静默取首项）；
     标题比较不区分大小写。"""
     if val in sig:
         return val
-    lv = str(val).lower()
+    lv = str(val).strip().lower()
     # 1) 无副作用直接查 db.sheets()（不调 resolve_page，避免向 stdout 打印歧义错误）
     exact_hits, prefix_hits = [], []
     for u, title, sch, dt in db.sheets():
@@ -3971,6 +3982,18 @@ def _resolve_cbb_target(db, sig, val):
             sig_hits.append(uuid)
     if len(sig_hits) == 1:
         return sig_hits[0]
+    if len(sig_hits) > 1:
+        return None
+    # 3) 回退匹配页标题块 @Board Name（用户重命名 CBB 原理图名而块符号保留原名时）：
+    #    直接复用 _cbb_sig 缓存的 @Board Name 索引（零额外解析），且要求候选页具备
+    #    端口定义并与调用方 pin_names 一致（若提供），杜绝误命中普通母图页。
+    bn_cands = list((db._cbb_bn_map or {}).get(lv, ()))
+    if pin_names:
+        bn_cands = [u for u in bn_cands if u in sig and sig[u][0] == pin_names]
+    else:
+        bn_cands = [u for u in bn_cands if u in sig and sig[u][0]]
+    if len(bn_cands) == 1:
+        return bn_cands[0]
     return None
 
 
@@ -4059,7 +4082,7 @@ def _expand_cbb(db, sheet, comp_pins, result, depth=0):
             if mapped is None and su:
                 mapped = _cbb_symbol_map(db).get(su)
             if mapped:
-                tmpl = _resolve_cbb_target(db, sig, mapped)
+                tmpl = _resolve_cbb_target(db, sig, mapped, pin_names=pin_names)
         if tmpl is None:
             # ④ 端口名集合匹配（兜底）：仅唯一候选自动采用——副本页内容
             #    可能不同（指纹不含连线），不做等价/多数决假设
@@ -5286,6 +5309,15 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
             if c.get("designator"):
                 des_locs.setdefault(c["designator"].upper(),
                                     []).append((title, sch, bkey))
+        # CBB 展开后的子元件（如 CBB1.U3）也写入 des_locs，避免以子元件为起点报错
+        # 或 BFS 经过子元件时因 des_locs 缺失而断链；排除合成 PORT* 伪位号。
+        for (des_k, _pin), _net in dom.items():
+            if des_k and "." in des_k:
+                du = des_k.upper()
+                loc = (title, sch, bkey)
+                locs = des_locs.setdefault(du, [])
+                if loc not in locs:
+                    locs.append(loc)
     # 按板独立建别名闭包，所有网络键均带 (bkey, root) 命名空间，杜绝跨板串网
     by_board = {}
     for bkey, title, dom in page_doms:
@@ -5414,6 +5446,13 @@ def _trace_multi(dbs, args):
             for c in sheet["components"]:
                 if c.get("designator"):
                     des_locs.setdefault(c["designator"].upper(), []).append((title, sch, bkey))
+            for (des_k, _pin), _net in dom.items():
+                if des_k and "." in des_k:
+                    du = des_k.upper()
+                    loc = (title, sch, bkey)
+                    locs = des_locs.setdefault(du, [])
+                    if loc not in locs:
+                        locs.append(loc)
         by_board = {}
         for bkey, title, dom in page_doms:
             by_board.setdefault(bkey, []).append((title, dom))
@@ -5746,8 +5785,10 @@ def cmd_find(db_or_dbs, args):
                     comp_pins, wires, pt_wires, endp = pinc
                     dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
                     by_board_doms.setdefault(sch, []).append((title, dom))
+            matched_direct = False
             for c in sheet["components"]:
                 if (c.get("designator") or "").upper() == des:
+                    matched_direct = True
                     d, n = sn.get(sch, ("?", "?"))
                     fr = _fmt_comp(c, dev)
                     nets = []
@@ -5757,6 +5798,23 @@ def cmd_find(db_or_dbs, args):
                                 nets.append(net)
                     hits.append({"eprj": di, "sheet": title, "schematic": d,
                                  "_sch_key": sch, **fr, "nets": nets})
+            if not matched_direct and not args.raw and pinc and "." in des:
+                cbb_nets = []
+                orig_des = None
+                for (dkey, _pin), net in dom.items():
+                    if dkey.upper() == des:
+                        if orig_des is None:
+                            orig_des = dkey
+                        if net:
+                            cbb_nets.append(net)
+                if orig_des is not None:
+                    d, _n = sn.get(sch, ("?", "?"))
+                    hits.append({"eprj": di, "sheet": title, "schematic": d,
+                                 "_sch_key": sch, "designator": orig_des,
+                                 "title": "(CBB展开)", "symbol_uuid": None,
+                                 "device_uuid": None, "device": "",
+                                 "description": "", "value": {},
+                                 "cbb_expanded": True, "nets": cbb_nets})
         # 按命中元件所属板分别构建别名闭包与跨页集合（跨板不串网）
         if not args.raw and by_board_doms:
             board_idx = {}
@@ -6200,29 +6258,32 @@ def cmd_search(db_or_dbs, args):
 def cmd_bom(db, args):
     """按器件归并全工程物料；--board 按板过滤；--json 含结构化 value。
     --bom-only 只保留 Add into BOM=yes 的器件（排除框图符号等）。
-    --board 匹配 @Board Name；若标题块未填，则回退匹配 schematic 的
-    display_name/name（不区分大小写）。"""
+    --board 优先匹配含原理图页的 schematic display_name/name（不区分大小写），
+    未命中时回退匹配页标题块 @Board Name。"""
     dev = db.device_map()
     sn = db.schem_map()
     bom = {}
-    for uuid, title, sch, dt in db.sheets():
-        if dt != 1:
-            continue
+    ab = (args.board or "").lower()
+    sheets = [s for s in db.sheets() if s[3] == 1]
+    active_sch = {s[2] for s in sheets}
+    # 仅在含原理图页的 schematic 中判定原理图名命中，避免空壳 schematic 阻断
+    # @Board Name 回退，同时避免跨板复制页残留旧标题块导致本板漏页或串入它板页。
+    match_by_sch = bool(ab) and any(
+        ab == (sn.get(sch, ("", ""))[0] or "").lower()
+        or ab == (sn.get(sch, ("", ""))[1] or "").lower()
+        for sch in active_sch
+    )
+    for uuid, title, sch, dt in sheets:
         sheet = parse_sheet(db, uuid)
         if sheet is None:
             continue
         board = sheet["attrs"].get("@Board Name", "")
-        if args.board:
-            # 统一不区分大小写（@Board Name 与 schematic 名兜底一致）
-            if board.lower() == args.board.lower():
-                pass
-            elif not board:
-                # 标题块未填 @Board Name 时按 schematic 名兜底（不区分大小写）
+        if ab:
+            if match_by_sch:
                 disp, name = sn.get(sch, ("", ""))
-                if args.board.lower() != disp.lower() and \
-                        args.board.lower() != name.lower():
+                if ab != (disp or "").lower() and ab != (name or "").lower():
                     continue
-            else:
+            elif board.lower() != ab:
                 continue
         for c in sheet["components"]:
             des = c.get("designator")
