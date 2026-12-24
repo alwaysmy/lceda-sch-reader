@@ -127,17 +127,25 @@ for tag in FILES:
         check(f"{tag} parse_sheet(PCB文档) 不崩溃", False,
               f"{type(e).__name__}: {str(e)[:60]}")
 
-    # 8. resolve_page 同名页
+    # 8. resolve_page 同名页（契约：未指定板名或坏板名一律硬报错 exit(2)，绝不静默选板）
     try:
         titles = {}
         for u, t, s, dt in sch_pages:
             titles.setdefault(t, []).append(u)
         dup = [t for t, us in titles.items() if len(us) > 1]
         if dup:
-            p1 = lr.resolve_page(db, dup[0])
-            p2 = lr.resolve_page(db, dup[0], schematic="不存在的板XYZ")
-            check(f"{tag} resolve_page 同名页+坏板名", True,
-                  f"dup={dup[0][:20]} p1={str(p1)[:8]} p2={p2}")
+            c1 = c2 = None
+            try:
+                lr.resolve_page(db, dup[0])
+            except SystemExit as se:
+                c1 = se.code
+            try:
+                lr.resolve_page(db, dup[0], schematic="不存在的板XYZ")
+            except SystemExit as se:
+                c2 = se.code
+            check(f"{tag} resolve_page 同名页+坏板名硬报错",
+                  c1 == 2 and c2 == 2,
+                  f"dup={dup[0][:20]} exit=({c1},{c2})")
         else:
             check(f"{tag} resolve_page 同名页", True, "无同名页")
     except Exception as e:

@@ -73,8 +73,9 @@ print(f"  工程: {EPRJ}")
 res = lr.detect_backend(EPRJ)
 db = res(EPRJ) if res != "DECRYPT_NEW" else lr.Epro2DB(lr._decrypt_new_eprj2(EPRJ))
 
-# 从 netlist 视角找出至少一组别名
-rows = []
+# 按板（schematic）视角找出至少一组同板别名（跨板不合并）
+sn = db.schem_map()
+by_board_rows = {}
 for uuid, title, sch, dt in db.sheets():
     if dt != 1:
         continue
@@ -87,23 +88,52 @@ for uuid, title, sch, dt in db.sheets():
     cp, ws, pw, ep = pinc
     dom = lr.resolve_nets_by_domain(db, sh, cp, ws, pw, ep)
     for (des, pin), net in dom.items():
-        rows.append((title, des, pin, net))
-root_of, groups = lr.build_alias_groups(n for _t, _d, _p, n in rows)
-multi = [names for names in groups.values() if len(names) > 1]
-check(bool(multi), f"工程里存在别名组（{len(multi)} 组）")
+        by_board_rows.setdefault(sch, []).append((title, des, pin, net))
+
+target_sch = None
+target_disp = None
+multi = []
+rows = []
+root_of, groups = {}, {}
+for sch, brows in by_board_rows.items():
+    r_of, grps = lr.build_alias_groups(n for _t, _d, _p, n in brows)
+    ms = [sorted(names) for names in grps.values() if len(names) > 1]
+    if ms:
+        target_sch = sch
+        target_disp = (sn.get(sch) or (sch, sch))[0] or sch
+        multi = ms
+        rows = brows
+        root_of, groups = r_of, grps
+        break
+check(bool(multi), f"工程单板 {target_disp} 内存在别名组（{len(multi)} 组）")
 
 if multi:
     names = sorted(multi[0])
     sets = {}
     for n in names:
         r, got = lr._netfind_one(db, n)
-        sets[n] = {(x["sheet"], x["designator"], str(x["pin"])) for x in r}
-        check(sorted(set(got)) == names,
-              f"netfind {n} 报出整组名字 {names}")
+        r_b = [x for x in r if x["schematic"] == target_disp]
+        sets[n] = {(x["sheet"], x["designator"], str(x["pin"])) for x in r_b}
+        check(set(got) >= set(names),
+              f"netfind {n} 包含该板整组别名 {names}")
     base = sets[names[0]]
     check(all(v == base for v in sets.values()),
-          f"各别名返回同一组连接点（{len(base)} 个）")
+          f"同板内各别名返回同一组连接点（{len(base)} 个）")
     check(len(base) > 0, "该组连接点非空")
+
+    # 跨板隔离验证：查询仅在 target_disp 出现的专属别名，不应带出其它板的页
+    uniq_alias = next(
+        (n for n in names if all(
+            n.upper() not in {t.upper()
+                              for _t, _d, _p, net in brows
+                              for t in lr.net_tokens(net)}
+            for s, brows in by_board_rows.items() if s != target_sch)),
+        None)
+    if uniq_alias:
+        r_u, _ = lr._netfind_one(db, uniq_alias)
+        boards_hit = {x["schematic"] for x in r_u}
+        check(boards_hit == {target_disp},
+              f"跨板隔离: 查板专属别名 {uniq_alias} 只命中 {target_disp}（实际={sorted(boards_hit)}）")
 
     # netlist 单行：按别名组聚合后，同一组不应出现在两行
     grouped = {}
@@ -114,10 +144,11 @@ if multi:
     check(len(reps) == len({root_of.get(k[0], k[0]) for k in reps}),
           "多个名字的域合并为同一聚合键（无重复行）")
 
-print("[3] pinmap：全局别名 + 跨页标注")
+print("[3] pinmap：同板跨页别名 + 跨页标注")
 if multi:
     names = sorted(multi[0])
-    rows_nf, _names = lr._netfind_one(db, names[0])
+    rows_nf_all, _names = lr._netfind_one(db, names[0])
+    rows_nf = [r for r in rows_nf_all if r["schematic"] == target_disp]
     pages = sorted({r["sheet"] for r in rows_nf})
     if rows_nf:
         pins = []
@@ -155,7 +186,10 @@ if multi:
             env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
             cwd=ROOT)
         try:
-            found = json.loads(proc.stdout)[0]
+            founds = json.loads(proc.stdout)
+            found = next((x for x in founds
+                          if x.get("schematic") == target_disp
+                          and x.get("sheet") == tgt["sheet"]), founds[0])
         except (ValueError, IndexError, KeyError):
             found = {}
         fg = [g for g in (found.get("net_groups") or [])

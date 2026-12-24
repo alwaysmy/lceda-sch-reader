@@ -500,6 +500,14 @@ def _net_members(dom, root_of, names):
     return sorted(got, key=natkey)
 
 
+def _page_board(db, page_uuid):
+    """返回指定页 uuid 所属的规范板键（sheets() 第 3 元素），未找到返回 None。"""
+    for u, _title, sch, dt in db.sheets():
+        if dt == 1 and u == page_uuid:
+            return sch
+    return None
+
+
 def _global_context(db, board=None):
     """网络上下文：``(root_of, groups, members_by_root, pages_by_root, counts,
     cid_names)``，**默认按板隔离**。
@@ -509,36 +517,43 @@ def _global_context(db, board=None):
 
     ⚠ **板边界 = 网络名空间边界**（2026-11-12 行为变更）。
 
-    LCEDA 规则：同一个 `.epro2` 里的多个 BOARD（schematic）是**不同的物理
-    PCB**，跨板不会因为名字相同就连通。原实现把所有板的 dom 值倒进同一个
-    并查集做别名闭包，导致「同名网在 A 板是 X 的别名、在 B 板是 Y 的别名」
-    被传递闭包成 `X == Y`。
-
-    实测（USB3_Artix_GTP，8 块板含历史副本）：
-        LiteRevB.1 板:  MGT_RX0_P ␟ USBC_RX_P   （短接符，正确）
-        Core.brd_1 板:  MGT_RX2_P ␟ USBC_RX_P   （短接符，正确）
-        ────────────────────────────────────────
-        跨板闭包 ⇒ MGT_RX0_P == MGT_RX2_P       （错误：两块不同 PCB）
-    结果 4 对完全独立的 GTP 收发通道被误报为短接。
-
-    ``board``：板名（schematic display/name）。给定时只在该板内闭包；
-    为 None 时**逐板分别闭包再合并结果**（不同板的同名网仍是不同网络，
-    因此合并时按 ``(board, name)`` 命名空间隔离）。
+    ``board``：板标识（可传 sheets() 第 3 元素，或板显示名/内部名）。给定时
+    **精确匹配**该板（不做子串匹配，避免 ``Core.brd`` 误吞 ``Core.brd_1``），
+    只在该板内做别名闭包并按板缓存。``cid_names`` 以 ``(page_uuid, cid)``
+    为键，避免同板多页间 ``e1/e2...`` 局部 ID 撞车。
     """
-    cache_attr = f"_alias_ctx_{abs(hash(board)) & 0xFFFFFF}" if board else "_alias_ctx"
-    cached = getattr(db, cache_attr, None)
-    if cached is not None:
-        return cached
+    cache = getattr(db, "_alias_ctx_by_board", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(db, "_alias_ctx_by_board", cache)
+        except Exception:
+            pass
+    cache_key = None if board is None else str(board)
+    if cache_key in cache:
+        return cache[cache_key]
 
-    pages = []          # [(board_display, title, dom)]
-    cid_names = {}
+    sn = db.schem_map() if board is not None else {}
+    target_l = str(board).lower() if board is not None else None
+
+    def _same_board(sch):
+        if target_l is None:
+            return True
+        if str(sch or "").lower() == target_l:
+            return True
+        dn = sn.get(sch)
+        if dn:
+            return any(k and str(k).lower() == target_l for k in dn)
+        return False
+
+    pages = []          # [(board_key, title, dom)]
+    cid_names = {}      # {(page_uuid, cid): set(net_tokens)}
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
             continue
-        # sheets() 第 3 元素本身就是板显示名
-        bname = sch or "?"
-        if board is not None and board.lower() not in (bname or "").lower():
+        if not _same_board(sch):
             continue
+        bname = sch if sch is not None else "?"
         sh = parse_sheet(db, uuid)
         if sh is None:
             continue
@@ -553,16 +568,12 @@ def _global_context(db, board=None):
             for p in plist:
                 names.update(net_tokens(
                     dom.get((des, p.get("key") or p["pin"]), "")))
-            key = (bname, cid)
-            cid_names.setdefault(key, set()).update(names)
+            cid_names.setdefault((uuid, cid), set()).update(names)
 
     (root_of, groups, members_by_root, pages_by_root,
      counts) = _global_net_index(pages)
     ctx = (root_of, groups, members_by_root, pages_by_root, counts, cid_names)
-    try:
-        setattr(db, cache_attr, ctx)
-    except Exception:
-        pass
+    cache[cache_key] = ctx
     return ctx
 
 
@@ -4202,19 +4213,19 @@ def resolve_page(db, page_name, schematic=None, strict=False):
     ``strict`` 为兼容旧调用保留，两种模式现在都直接报错退出 2。
     """
     target = schematic
-    # 板名 -> schematics 行的映射（sheets() 第 3 元素是板显示名）
+    # 板标识（uuid / 内部名 / 显示名）-> 全部等价标识映射，兼容各后端 sheets()[2]
+    # 可能是 uuid（LcedaDB/Eprj3DB）或板显示名（Epro2DB/EproDB）
     by_disp = {}
     for u_, name_, disp_ in db.schematics():
-        for k in (disp_, name_):
-            if k:
-                by_disp.setdefault(k.lower(), (name_, disp_))
+        aliases = tuple(k for k in (u_, name_, disp_) if k)
+        for k in aliases:
+            by_disp.setdefault(str(k).lower(), aliases)
     matches = []
     for uuid, title, sch, dt in db.sheets():
         if title == page_name or title.endswith("::" + page_name):
             if target is None:
                 matches.append((uuid, sch))
             else:
-                # sch 已是板显示名；额外兼容用户写内部名的情况
                 cand = {str(sch).lower()}
                 for k in (by_disp.get(str(sch).lower()) or ()):
                     if k:
@@ -4255,12 +4266,17 @@ def board_times(db):
     板名 = BOARD.META.title（用户命名，可能自己带 .brd/.sch 之类的字样，
     那是名字的一部分，工具不得据此推断类型）。
 
-    updateTime 取自该板所有 DOCHEAD 编辑段：创建=最早，最后编辑=最晚。
+    updateTime 取自该板所有 DOCHEAD 编辑段（仅 Epro2DB 具备 `_dh`）：
+    创建=最早，最后编辑=最晚；其余后端无 DOCHEAD 时间戳，安全返回空字典。
     """
+    if not (hasattr(db, "_docs") and hasattr(db, "_meta") and hasattr(db, "_dh")):
+        return {}
     out = {}
     # schematic uuid -> 该 schematic 下所有页/板文档的 uuid
     sch_docs = {}
     for u, d in db._docs.items():
+        if not isinstance(d, dict):
+            continue
         dt = d.get("docType")
         if dt == "SCH_PAGE":
             su = (db._meta.get(u) or {}).get("schematic") or ""
@@ -4291,24 +4307,26 @@ def board_inventory(db):
     板识别完全走 LCEDA 结构（BOARD/SCH 文档 + schematics 表），
     **不依赖文件名/后缀**。
 
-    ⚠ ``sheets()`` 返回的第 3 元素是**板显示名**（不是 schematic uuid），
-    所以页数统计必须以「板名」为键；时间则按 schematic uuid 取。
+    兼容各后端：``sheets()`` 第 3 元素在 LcedaDB/Eprj3DB 为 schematic uuid，
+    在 Epro2DB/EproDB 为板显示名，因此按 uuid / display / name 依次匹配页数。
     """
     times = board_times(db)
-    # 板名 -> 页数（sheets() 第 3 元素即板显示名）
-    pages_by_name = {}
+    pages_by_sch = {}
     for uuid, title, sch, dt in db.sheets():
         if dt == 1:
-            pages_by_name[sch] = pages_by_name.get(sch, 0) + 1
+            pages_by_sch[sch] = pages_by_sch.get(sch, 0) + 1
     rows = []
     for uuid, name, disp in db.schematics():
         c, u, who = times.get(uuid, ("", "", ""))
-        key = disp or name
+        cnt = (pages_by_sch.get(uuid)
+               or pages_by_sch.get(disp)
+               or pages_by_sch.get(name)
+               or 0)
         rows.append({
             "uuid": uuid,
             "name": name,
             "display": disp,
-            "pages": pages_by_name.get(key, 0),
+            "pages": cnt,
             "created": c,
             "updated": u,
             "last_user": who,
@@ -4323,7 +4341,12 @@ def board_ambiguity_error(db, page_name, matches):
     设计取向：**宁可直接失败，绝不静默挑一块板**。静默选错板得出的结论
     看起来完全正常，但分析的是另一块板 —— 这是最危险的一类错误。
     """
-    inv = {r["uuid"]: r for r in board_inventory(db)}
+    inv_rows = board_inventory(db)
+    inv = {}
+    for r in inv_rows:
+        for k in (r["uuid"], r.get("display"), r.get("name")):
+            if k:
+                inv.setdefault(k, r)
     lines = [f"错误: 页名 {page_name!r} 在 {len(matches)} 个板中重名，"
              f"必须用 --schematic 指定板名。", "", "候选板:"]
     for i, (uuid_, sch) in enumerate(matches, 1):
@@ -4338,7 +4361,7 @@ def board_ambiguity_error(db, page_name, matches):
             bits.append(f"{r['pages']} 页")
         suffix = f"  ({', '.join(bits)})" if bits else ""
         lines.append(f"  [{i}] {disp}{suffix}")
-    total = len(inv)
+    total = len(inv_rows)
     lines += ["",
               f"本工程共 {total} 个板/子模块。先跑 `boards` 看全量清单再指定。",
               "提示: 带 _1 / _bak / _备份 / 版本号递增的板通常是历史副本，"
@@ -4718,7 +4741,8 @@ def cmd_pinmap(db, args):
     # --no-global 退回只在当前页合并（大工程提速用）。
     if not args.no_domain:
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        ctx = None if getattr(args, "no_global", False) else _global_context(db)
+        ctx = (None if getattr(args, "no_global", False)
+               else _global_context(db, board=_page_board(db, page)))
         for row in rows:
             for pm in row["pins"]:
                 key = (row["designator"], pm["pin"])
@@ -4863,7 +4887,7 @@ def cmd_nets(db, args):
                 counts[tok] = counts.get(tok, 0) + 1
     else:
         (root_of, groups, _members, pages_by_root,
-         counts, _cn) = _global_context(db)
+         counts, _cn) = _global_context(db, board=_page_board(db, page))
     # 网络 -> 元件（designator 去重合并）
     net_comps = {}
     for (des, pin), net in dom.items():
@@ -4929,7 +4953,7 @@ def cmd_pins(db, args):
         use_global = False
     else:
         (root_of, groups, _members, pages_by_root,
-         counts, _cn) = _global_context(db)
+         counts, _cn) = _global_context(db, board=_page_board(db, page))
         use_global = True
     rows = []
     seen = set()
@@ -5402,12 +5426,11 @@ def _trace_multi(dbs, args):
 
 
 def cmd_netlist(db, args):
-    """跨页网络归并：网络名 -> 出现的页与归属元件（连通域精确方案）。
-    同一物理网络的多个名字（导线 NET / 端口 Name 别名）合并为一行，
-    行内 ``aliases`` 给出全部名字；主名选取见 pick_primary_name。"""
+    """跨页网络归并：网络名 -> 出现的页与归属元件（连通域精确方案，按板隔离）。
+    同一板内同一物理网络的多个名字（导线 NET / 端口 Name 别名）合并为一行，
+    不同板之间互不合并；行内 ``aliases`` 给出该板内全部名字。"""
     sn = db.schem_map()
-    pages = []
-    counts = {}
+    by_board = {}
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
             continue
@@ -5419,45 +5442,53 @@ def cmd_netlist(db, args):
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        pages.append((title, dom))
-        for net in dom.values():
-            for tok in net_tokens(net):
-                counts[tok] = counts.get(tok, 0) + 1
-    root_of, groups = build_alias_groups(
-        v for _t, d in pages for v in d.values())
-    agg = {}
-    for title, dom in pages:
-        for (des, pin), net in dom.items():
-            if not net:
-                continue
-            for tok in net_tokens(net):
-                e = agg.setdefault(root_of.get(tok, tok),
-                                  {"sheets": [], "components": []})
-                if title not in e["sheets"]:
-                    e["sheets"].append(title)
-                if des not in e["components"]:
-                    e["components"].append(des)
+        by_board.setdefault(sch, []).append((title, dom))
+    multi_board = len(by_board) > 1
     rows = []
-    for root, e in agg.items():
-        names = groups.get(root, [root])
-        net = pick_primary_name(names, counts)
-        row = {"net": net, "sheets": e["sheets"],
-               "components": sorted([c or "" for c in e["components"]], key=natkey)}
-        if len(names) > 1:
-            row["aliases"] = names
-        rows.append(row)
-        if not args.json:
-            label = net_names_label(names)
-            out(f"{str(label or '(未命名)'):24s}  {','.join(e['sheets']):28s}  "
-                f"{','.join(sorted([c or '' for c in e['components']], key=natkey))}")
-    rows.sort(key=lambda r: r["net"] or "")
+    for sch, pages in by_board.items():
+        d, _n = sn.get(sch, (sch or "?", sch or "?"))
+        counts = {}
+        for _t, dom in pages:
+            for net in dom.values():
+                for tok in net_tokens(net):
+                    counts[tok] = counts.get(tok, 0) + 1
+        root_of, groups = build_alias_groups(
+            v for _t, dom in pages for v in dom.values())
+        agg = {}
+        for title, dom in pages:
+            for (des, pin), net in dom.items():
+                if not net:
+                    continue
+                for tok in net_tokens(net):
+                    e = agg.setdefault(root_of.get(tok, tok),
+                                      {"sheets": [], "components": []})
+                    if title not in e["sheets"]:
+                        e["sheets"].append(title)
+                    if des not in e["components"]:
+                        e["components"].append(des)
+        for root, e in agg.items():
+            names = groups.get(root, [root])
+            net = pick_primary_name(names, counts)
+            row = {"net": net, "sheets": e["sheets"],
+                   "components": sorted([c or "" for c in e["components"]], key=natkey)}
+            if multi_board:
+                row["schematic"] = d
+            if len(names) > 1:
+                row["aliases"] = names
+            rows.append(row)
+            if not args.json:
+                label = net_names_label(names)
+                btag = f"[{d}] " if multi_board else ""
+                out(f"{btag}{str(label or '(未命名)'):24s}  {','.join(e['sheets']):28s}  "
+                    f"{','.join(sorted([c or '' for c in e['components']], key=natkey))}")
+    rows.sort(key=lambda r: (r.get("schematic") or "", r["net"] or ""))
     if args.json:
         outj(rows)
 
 
 def cmd_find(db_or_dbs, args):
-    """Designator 反查：定位元件所在页/板及网络。支持多工程（--eprj 多次），
-    每条命中带 eprj 索引，json 顶层含 projects 映射。"""
+    """Designator 反查：定位元件所在页/板及网络（按板隔离别名闭包）。
+    支持多工程（--eprj 多次），每条命中带 eprj 索引，json 顶层含 projects 映射。"""
     dbs = db_or_dbs if isinstance(db_or_dbs, list) else [db_or_dbs]
     multi = len(dbs) > 1
     des = args.designator.upper()
@@ -5465,7 +5496,7 @@ def cmd_find(db_or_dbs, args):
     for di, db in enumerate(dbs):
         sn = db.schem_map()
         dev = db.device_map()
-        page_doms = []
+        by_board_doms = {}
         for uuid, title, sch, dt in db.sheets():
             if dt != 1:
                 continue
@@ -5481,7 +5512,7 @@ def cmd_find(db_or_dbs, args):
                 if pinc:
                     comp_pins, wires, pt_wires, endp = pinc
                     dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-                    page_doms.append((title, dom))
+                    by_board_doms.setdefault(sch, []).append((title, dom))
             for c in sheet["components"]:
                 if (c.get("designator") or "").upper() == des:
                     d, n = sn.get(sch, ("?", "?"))
@@ -5492,14 +5523,20 @@ def cmd_find(db_or_dbs, args):
                             if dkey.upper() == des and net:
                                 nets.append(net)
                     hits.append({"eprj": di, "sheet": title, "schematic": d,
-                                 **fr, "nets": nets})
-        # 同一物理网络的多个名字：按全局别名分组（与 netfind/netlist 同源）
-        if not args.raw and page_doms:
-            (root_of, groups, _members, pages_by_root,
-             counts) = _global_net_index(page_doms)
+                                 "_sch_key": sch, **fr, "nets": nets})
+        # 按命中元件所属板分别构建别名闭包与跨页集合（跨板不串网）
+        if not args.raw and by_board_doms:
+            board_idx = {}
             for h in hits:
                 if h.get("eprj") != di:
                     continue
+                sk = h.pop("_sch_key", None)
+                if sk not in by_board_doms:
+                    continue
+                if sk not in board_idx:
+                    board_idx[sk] = _global_net_index(by_board_doms[sk])
+                (root_of, groups, _members, pages_by_root,
+                 counts) = board_idx[sk]
                 toks = {t for n in h.get("nets") or [] for t in net_tokens(n)}
                 roots = {root_of.get(t, t) for t in toks}
                 gs = []
@@ -5515,6 +5552,9 @@ def cmd_find(db_or_dbs, args):
                 gs.sort(key=lambda x: x["net"])
                 if gs:
                     h["net_groups"] = gs
+        else:
+            for h in hits:
+                h.pop("_sch_key", None)
     if not hits:
         out(f"未找到 {des}")
         sys.exit(2)
@@ -5641,10 +5681,11 @@ def cmd_netfind(db_or_dbs, args):
 
 
 def _netfind_many(db, net_names):
-    """单工程批量网络查询。一次构建全工程连通域与别名闭包，返回
-    ``{net_name: (rows, alias_names)}``。"""
+    """单工程批量网络查询（按板隔离别名闭包）。一次扫描全工程连通域，
+    每块板独立建别名闭包，返回 ``{net_name: (rows, alias_names)}``。"""
     sn = db.schem_map()
-    pages = []
+    pages = []          # [(sch_key, title, d, dom, comp_pins, wires, pt_wires)]
+    by_board = {}       # sch_key -> [page_idx, ...]
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
             continue
@@ -5656,15 +5697,22 @@ def _netfind_many(db, net_names):
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        d, n = sn.get(sch, ("?", "?"))
-        pages.append((title, d, dom, comp_pins, wires, pt_wires))
-    root_of, groups = build_alias_groups(
-        v for _t, _d, dom, _cp, _ws, _pw in pages for v in dom.values())
-    upper_root = {name.upper(): root for name, root in root_of.items()}
+        d, _n = sn.get(sch, (sch or "?", sch or "?"))
+        idx = len(pages)
+        pages.append((sch, title, d, dom, comp_pins, wires, pt_wires))
+        by_board.setdefault(sch, []).append(idx)
+
+    # 每块板独立构建别名闭包（跨板绝不传递合并）
+    board_alias = {}    # sch_key -> (root_of, groups, upper_root)
+    for sch, idxs in by_board.items():
+        b_root, b_groups = build_alias_groups(
+            v for i in idxs for v in pages[i][3].values())
+        b_upper = {name.upper(): root for name, root in b_root.items()}
+        board_alias[sch] = (b_root, b_groups, b_upper)
 
     # 预建每页位号引脚表（多网络查询共享）
     page_pmaps = []
-    for title, d, dom, cp, ws, pw in pages:
+    for _sch, title, d, dom, cp, ws, pw in pages:
         pmap = {}
         for (des, _cid), plist in cp.items():
             pmap.setdefault(des, []).extend(
@@ -5675,51 +5723,55 @@ def _netfind_many(db, net_names):
 
     out_map = {}
     for net_name in net_names:
-        hit_root = upper_root.get(net_name.upper())
-        if hit_root is None:
-            out_map[net_name] = ([], [])
-            continue
-        names = groups.get(hit_root, [])
-        found = {}
-        for title, d, dom, cp, ws, pw in pages:
-            for (des, pin), net in dom.items():
-                if not net:
-                    continue
-                if any(root_of.get(t, t) == hit_root for t in net_tokens(net)):
-                    found.setdefault((title, d), []).append((des, pin))
+        q_up = net_name.upper()
         rows = []
-        for idx, (title, d, dom, cp, ws, pw) in enumerate(pages):
-            key = (title, d)
-            if key not in found:
+        all_names = set()
+        for sch, idxs in by_board.items():
+            root_of, groups, upper_root = board_alias[sch]
+            hit_root = upper_root.get(q_up)
+            if hit_root is None:
                 continue
-            pmap = page_pmaps[idx]
-            for des, pin in sorted(found[key], key=lambda x: (x[0], str(x[1]))):
-                r = {"sheet": title, "schematic": d,
-                     "designator": des, "pin": pin}
-                if len(names) > 1:
-                    r["aliases"] = names
-                plist = pmap.get(des) or []
-                _pre = re.match(r"^[A-Z]+", des.upper())
-                _prefix = _pre.group(0) if _pre else ""
-                # 只对"串联类"两脚件提示（电阻/电感/磁珠/短接/二极管等）；
-                # 电容多为去耦，另一脚是 GND，提示只会造成噪声。
-                if len(plist) == 2 and _prefix != "C":
-                    other = next((x for x in plist if x[0] != pin), None)
-                    if other:
-                        opin, onet, pobj = other
-                        same_net = bool(onet) and any(
-                            root_of.get(t, t) == hit_root
-                            for t in net_tokens(onet))
-                        if not same_net:
-                            o = {"pin": opin,
-                                 "net": net_disp(onet) if onet else ""}
-                            peers = _wire_peers_for_pin(pobj, cp, ws, pw) \
-                                if not onet else []
-                            if peers:
-                                o["wire_peers"] = peers
-                            r["other_side"] = o
-                rows.append(r)
-        out_map[net_name] = (rows, names)
+            names = groups.get(hit_root, [])
+            all_names.update(names)
+            for idx in idxs:
+                _s, title, d, dom, cp, ws, pw = pages[idx]
+                matched = []
+                for (des, pin), net in dom.items():
+                    if not net:
+                        continue
+                    if any(root_of.get(t, t) == hit_root
+                           for t in net_tokens(net)):
+                        matched.append((des, pin))
+                if not matched:
+                    continue
+                pmap = page_pmaps[idx]
+                for des, pin in sorted(matched, key=lambda x: (x[0], str(x[1]))):
+                    r = {"sheet": title, "schematic": d,
+                         "designator": des, "pin": pin}
+                    if len(names) > 1:
+                        r["aliases"] = names
+                    plist = pmap.get(des) or []
+                    _pre = re.match(r"^[A-Z]+", des.upper())
+                    _prefix = _pre.group(0) if _pre else ""
+                    # 只对"串联类"两脚件提示（电阻/电感/磁珠/短接/二极管等）；
+                    # 电容多为去耦，另一脚是 GND，提示只会造成噪声。
+                    if len(plist) == 2 and _prefix != "C":
+                        other = next((x for x in plist if x[0] != pin), None)
+                        if other:
+                            opin, onet, pobj = other
+                            same_net = bool(onet) and any(
+                                root_of.get(t, t) == hit_root
+                                for t in net_tokens(onet))
+                            if not same_net:
+                                o = {"pin": opin,
+                                     "net": net_disp(onet) if onet else ""}
+                                peers = _wire_peers_for_pin(pobj, cp, ws, pw) \
+                                    if not onet else []
+                                if peers:
+                                    o["wire_peers"] = peers
+                                r["other_side"] = o
+                    rows.append(r)
+        out_map[net_name] = (rows, sorted(all_names))
     return out_map
 
 
@@ -5858,20 +5910,20 @@ def cmd_search(db_or_dbs, args):
                 continue
             d, n = sn.get(sch, ("?", "?"))
             hits = sorted(hits)
-            pages.append((title, d, hits))
+            pages.append((uuid, title, d, sch, hits))
             if not need_ctx and any(_parse_name_attr(h) for h in hits):
                 need_ctx = True
-        ctx = _global_context(db) if need_ctx else None
-        for title, d, hits in pages:
+        for uuid, title, d, sch, hits in pages:
             hints = []
-            if ctx:
-                root_of, groups, members_by_root, _pgs, _cnts, cid_names = ctx
+            if need_ctx:
+                (root_of, groups, members_by_root, _pgs, _cnts,
+                 cid_names) = _global_context(db, board=sch)
                 for h in hits:
                     pr = _parse_name_attr(h)
                     if not pr:
                         continue
                     cid, key, val = pr
-                    names = cid_names.get(cid) or set()
+                    names = cid_names.get((uuid, cid)) or set()
                     if not names:
                         continue
                     roots = {root_of.get(x, x) for x in names}
@@ -6051,12 +6103,16 @@ def cmd_polar(db, args):
                       f"该页极性器件网络列为空", file=sys.stderr)
             dom = {}
         sd = schem_disp.get(s, (s, s))
-        pages.append((t, sh, cp, dom, sd[0] or sd[1] or s, ws, pw))
+        pages.append((t, sh, cp, dom, sd[0] or sd[1] or s, s, ws, pw))
 
-    root_of, groups, members_by_root, _pages_by_root, counts = _global_net_index(
-        [(n, t, dom) for t, _sh, _cp, dom, n, _ws, _pw in pages])
+    by_board_doms = {}
+    for t, _sh, _cp, dom, _sn, sk, _ws, _pw in pages:
+        by_board_doms.setdefault(sk, []).append((t, dom))
+    board_idx = {sk: _global_net_index(bdoms)
+                 for sk, bdoms in by_board_doms.items()}
 
-    for t, sh, cp, dom, sch_name, ws, pw in pages:
+    for t, sh, cp, dom, sch_name, sk, ws, pw in pages:
+        root_of, groups, members_by_root, _pages_by_root, counts = board_idx[sk]
         for c in sh["components"]:
             des = _synth_designator(db, c)
             if not des:
