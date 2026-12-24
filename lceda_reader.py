@@ -3478,7 +3478,11 @@ def cmd_boards(db, args):
     ep = getattr(args, "eprj_paths", None)
     ep_s = os.path.basename(ep[0]) if ep else ""
     inv = board_inventory(db)
-    inv_by_uuid = {r["uuid"]: r for r in inv}
+    inv_by_key = {}
+    for r in inv:
+        for k in (r.get("uuid"), r.get("display"), r.get("name")):
+            if k:
+                inv_by_key.setdefault(k, r)
 
     # ---- 板汇总（新）----
     if not args.json:
@@ -3510,8 +3514,8 @@ def cmd_boards(db, args):
                   "Description", "@Page No"):
             if k in sheet["attrs"] and sheet["attrs"][k]:
                 info[k] = sheet["attrs"][k]
-        d, n = sn.get(sch, ("?", "?"))
-        br = inv_by_uuid.get(sch) or {}
+        d, n = sn.get(sch, (sch or "?", sch or "?"))
+        br = inv_by_key.get(sch) or inv_by_key.get(d) or {}
         rows.append({"sheet": title, "schematic": d,
                      "board_updated": br.get("updated") or "",
                      "board_pages": br.get("pages") or 0,
@@ -3937,7 +3941,10 @@ def _resolve_cbb_target(db, sig, val):
     （取其首页）；标题比较不区分大小写。"""
     if val in sig:
         return val
-    u = resolve_page(db, val)
+    try:
+        u = resolve_page(db, val)
+    except SystemExit:
+        u = None
     if u:
         return u
     lv = str(val).lower()
@@ -4260,31 +4267,53 @@ def _fmt_ms(ms):
 
 
 def board_times(db):
-    """板（schematic）-> (created, updated, last_user)。
+    """板（schematic / board）-> (created, updated, last_user)。
 
     ⚠ **板身份来自 LCEDA 的 BOARD/schematics 文档，不是文件名后缀**。
     板名 = BOARD.META.title（用户命名，可能自己带 .brd/.sch 之类的字样，
     那是名字的一部分，工具不得据此推断类型）。
 
-    updateTime 取自该板所有 DOCHEAD 编辑段（仅 Epro2DB 具备 `_dh`）：
-    创建=最早，最后编辑=最晚；其余后端无 DOCHEAD 时间戳，安全返回空字典。
+    updateTime 取自该板所有关联文档（BOARD + SCH + SCH_PAGE + PCB）的
+    DOCHEAD 编辑段（仅 Epro2DB 具备 `_dh`）：创建=最早，最后编辑=最晚；
+    其余后端无 DOCHEAD 时间戳，安全返回空字典。
     """
     if not (hasattr(db, "_docs") and hasattr(db, "_meta") and hasattr(db, "_dh")):
         return {}
     out = {}
-    # schematic uuid -> 该 schematic 下所有页/板文档的 uuid
-    sch_docs = {}
+    schs = getattr(db, "_schs", None) or {}
+    board_uuids = {u for u, _t, _ in (getattr(db, "_boards", None) or [])}
+
+    def _owner_key(su):
+        """将 SCH uuid 归属到其所属 BOARD uuid；游离 SCH 保留自身 uuid。"""
+        if not su:
+            return ""
+        bu = (schs.get(su) or {}).get("board") or ""
+        return bu if bu in board_uuids else su
+
+    # owner_uuid (BOARD uuid 或游离 SCH uuid) -> 该板下所有关联文档 uuid
+    owner_docs = {}
     for u, d in db._docs.items():
         if not isinstance(d, dict):
             continue
         dt = d.get("docType")
+        meta = db._meta.get(u) or {}
         if dt == "SCH_PAGE":
-            su = (db._meta.get(u) or {}).get("schematic") or ""
-            if su:
-                sch_docs.setdefault(su, []).append(u)
-        elif dt in ("SCH", "BOARD", "PCB"):
-            sch_docs.setdefault(u, []).append(u)
-    for su, doc_ids in sch_docs.items():
+            su = meta.get("schematic") or meta.get("schematic_uuid") or ""
+            key = _owner_key(su)
+            if key:
+                owner_docs.setdefault(key, []).append(u)
+        elif dt == "SCH":
+            key = _owner_key(u)
+            if key:
+                owner_docs.setdefault(key, []).append(u)
+        elif dt == "PCB":
+            bu = meta.get("board") or ""
+            key = bu if bu in board_uuids else u
+            owner_docs.setdefault(key, []).append(u)
+        elif dt == "BOARD":
+            owner_docs.setdefault(u, []).append(u)
+
+    for key, doc_ids in owner_docs.items():
         times, users = [], []
         for du in doc_ids:
             for x in (db._dh.get(du) or []):
@@ -4293,22 +4322,23 @@ def board_times(db):
                     times.append(t)
                     users.append((t, x.get("user") or x.get("username") or ""))
         if not times:
-            out[su] = ("", "", "")
+            out[key] = ("", "", "")
             continue
         last_user = max(users, key=lambda p: p[0])[1] if users else ""
-        out[su] = (_fmt_ms(min(times)), _fmt_ms(max(times)), last_user)
+        out[key] = (_fmt_ms(min(times)), _fmt_ms(max(times)), last_user)
     return out
 
 
 def board_inventory(db):
-    """工程内所有板（schematic）的清单，按板名排序。
+    """工程内所有板（含游离原理图）的清单，按板名排序。
 
     返回 ``[{uuid, name, display, pages, created, updated, last_user}]``。
     板识别完全走 LCEDA 结构（BOARD/SCH 文档 + schematics 表），
     **不依赖文件名/后缀**。
 
     兼容各后端：``sheets()`` 第 3 元素在 LcedaDB/Eprj3DB 为 schematic uuid，
-    在 Epro2DB/EproDB 为板显示名，因此按 uuid / display / name 依次匹配页数。
+    在 Epro2DB/EproDB 为板显示名，因此按 uuid / display / name 依次匹配页数；
+    Epro2DB 的游离 SCH（未绑定 BOARD）也会补充进清单，避免页数/候选数矛盾。
     """
     times = board_times(db)
     pages_by_sch = {}
@@ -4316,6 +4346,7 @@ def board_inventory(db):
         if dt == 1:
             pages_by_sch[sch] = pages_by_sch.get(sch, 0) + 1
     rows = []
+    seen_keys = set()
     for uuid, name, disp in db.schematics():
         c, u, who = times.get(uuid, ("", "", ""))
         cnt = (pages_by_sch.get(uuid)
@@ -4331,6 +4362,32 @@ def board_inventory(db):
             "updated": u,
             "last_user": who,
         })
+        for k in (uuid, disp, name):
+            if k:
+                seen_keys.add(k)
+    # 补充未出现在 schematics() 中的游离原理图（如 Epro2DB 游离 SCH）
+    free_sch_uuid = {}
+    if hasattr(db, "_schs") and hasattr(db, "_boards"):
+        bu_set = {u for u, _t, _ in (db._boards or [])}
+        for su, s in (db._schs or {}).items():
+            if s.get("board") not in bu_set:
+                st = s.get("title") or su
+                free_sch_uuid.setdefault(st, su)
+    for sch, cnt in pages_by_sch.items():
+        if not sch or sch in seen_keys:
+            continue
+        su = free_sch_uuid.get(sch, sch)
+        c, u, who = times.get(su, ("", "", ""))
+        rows.append({
+            "uuid": su,
+            "name": str(sch),
+            "display": str(sch),
+            "pages": cnt,
+            "created": c,
+            "updated": u,
+            "last_user": who,
+        })
+        seen_keys.add(sch)
     rows.sort(key=lambda r: natkey(r["display"] or r["name"] or ""))
     return rows
 
@@ -5050,46 +5107,52 @@ def _collect_board_bridges(args, len_dbs):
 
 
 def _trace_apply_board_bridges(db, root_of, groups, board_bridges):
-    """把 --link 指定的板间**同名网络**打通（仅限连接器所在网络）。
+    """把 --link 指定的板间**同名网络**打通（仅限两侧连接器所在网络）。
 
     跨板默认不连通（LCEDA 规则）。只有显式 --link 声明「板A 的 H2 插到
     板B 的 H3」之后，两侧连接器上同名网络才视为连通。
 
-    做法：对每对桥，取两侧连接器各自所在的网络名集合；交集（同名网）
-    在 root_of 里合并成同一组，并补进 groups。返回合并次数。
+    ``root_of`` 与 ``groups`` 均以 ``(board_key, net_name)`` 为命名空间键，
+    因此桥接只合并指定两块板上的交集网络，**绝不污染未参与 --link 的第三块板**。
+    兼容所有后端（sheets()[2] 为 uuid 或显示名均可精确匹配）。
     """
     if not board_bridges:
         return 0
 
-    # 板名精确匹配（大小写不敏感、**不做子串匹配**——避免 'A.brd' 命中
-    # 'A.brd_1' 这类历史副本）。sheets() 第 3 元素即板显示名。
     inv = board_inventory(db)
-    known = {}
-    for r in inv:
-        for k in (r.get("display"), r.get("name")):
-            if k:
-                known.setdefault(str(k).lower(), str(r.get("display") or k))
+    # 收集 sheets() 实际使用的板键，便于把用户输入的板名映射到规范 board_key
+    sheet_sch_keys = set()
+    for _u, _t, sch, dt in db.sheets():
+        if dt == 1:
+            sheet_sch_keys.add(_board_of(db, sch))
 
-    if not board_bridges:
-        return 0
+    # 小写别名（display / name / uuid）-> (规范 board_key, 显示名)
+    known = {}
+    avail_disp = []
+    for r in inv:
+        disp = str(r.get("display") or r.get("name") or r.get("uuid") or "")
+        if disp:
+            avail_disp.append(disp)
+        cand_keys = [str(k) for k in (r.get("uuid"), r.get("display"), r.get("name")) if k]
+        canon = next((k for k in cand_keys if k in sheet_sch_keys),
+                     cand_keys[0] if cand_keys else "")
+        for k in cand_keys:
+            known.setdefault(k.lower(), (canon, disp))
+
     bad = [b for br in board_bridges for b in (br[0], br[2])
            if str(b).lower() not in known]
     if bad:
         out(f"--link 板名不存在: {sorted(set(bad))}\n"
-            f"本工程可用板: {sorted(set(v for v in known.values()))}")
+            f"本工程可用板: {sorted(set(avail_disp))}")
         sys.exit(2)
 
-    def _match_board(want, sch):
-        """板名匹配：大小写不敏感精确比较。"""
-        return str(want).lower() == str(sch or "").lower()
-
-    def conn_nets(board, des):
+    def conn_nets(bkey, des):
         """该板该设计符所在的所有网络名（裸名）。"""
         got = set()
         for uuid, title, sch, dt in db.sheets():
             if dt != 1:
                 continue
-            if not _match_board(board, sch):
+            if _board_of(db, sch) != bkey:
                 continue
             sh = parse_sheet(db, uuid)
             if sh is None:
@@ -5106,21 +5169,31 @@ def _trace_apply_board_bridges(db, root_of, groups, board_bridges):
 
     merged = 0
     for (ba, des_a, bb, des_b) in board_bridges:
-        na = conn_nets(ba, des_a)
-        nb = conn_nets(bb, des_b)
+        bka, _ = known[str(ba).lower()]
+        bkb, _ = known[str(bb).lower()]
+        na = conn_nets(bka, des_a)
+        nb = conn_nets(bkb, des_b)
         shared = na & nb
         if not shared:
             print(f"[lceda_reader] 警告: --link {ba}:{des_a}<->{bb}:{des_b} "
                   f"两侧没有同名网络（{des_a}:{sorted(na)} / {des_b}:{sorted(nb)}），"
                   f"桥接无效", file=sys.stderr)
             continue
-        first = sorted(shared)[0]
         for nm in sorted(shared):
-            ra, rb = root_of.get(first, first), root_of.get(nm, nm)
+            ka = (bka, nm)
+            kb = (bkb, nm)
+            ra = root_of.get(ka, ka)
+            rb = root_of.get(kb, kb)
             if ra != rb:
-                root_of[nm] = ra
+                # 把所有指向 rb 的键整体改指 ra，保证两组完整合并无残留
+                for k, v in list(root_of.items()):
+                    if v == rb:
+                        root_of[k] = ra
+                root_of[ka] = ra
+                root_of[kb] = ra
+                groups[ra] = sorted(
+                    set(groups.get(ra, [nm])) | set(groups.pop(rb, [nm])))
                 merged += 1
-        groups[first] = sorted(set(groups.get(first, [first])) | shared)
         print(f"[lceda_reader] --link 板桥 {ba}:{des_a} <-> {bb}:{des_b} "
               f"打通 {len(shared)} 个同名网: {sorted(shared)}", file=sys.stderr)
     return merged
@@ -5145,15 +5218,15 @@ def cmd_trace(db_or_dbs, args):
     return _trace_multi(dbs, args)
 
 def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
-    """单工程链路追踪（原 cmd_trace 逻辑）。
+    """单工程链路追踪（按板严格隔离命名空间）。
 
     ``board_bridges``：``[(board_a, des_a, board_b, des_b)]``，把显式声明的
-    板间连接器上的同名网络打通；为空时跨板**不连通**（LCEDA 规则）。
+    板间连接器上的同名网络打通；为空时跨板**绝不连通**（LCEDA 规则）。
     """
     sn = db.schem_map()
     dev = db.device_map()
-    page_doms = []
-    des_locs = {}    # designator -> [(sheet, schematic)]
+    page_doms = []   # [(bkey, title, dom)]
+    des_locs = {}    # designator -> [(title, sch, bkey)]
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
             continue
@@ -5166,72 +5239,98 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-        page_doms.append((_board_of(db, sch), title, dom))
+        bkey = _board_of(db, sch)
+        page_doms.append((bkey, title, dom))
         for c in sheet["components"]:
             if c.get("designator"):
                 des_locs.setdefault(c["designator"].upper(),
-                                    []).append((title, sch))
-    # 按**别名组**建索引：同一物理网络多个名字只算一条边（此前每个名字各算一条，
-    # 看起来像多条网络）。root -> {sheet: set(designators)}
-    root_of, groups, _members, _pages, counts = _global_net_index(page_doms)
+                                    []).append((title, sch, bkey))
+    # 按板独立建别名闭包，所有网络键均带 (bkey, root) 命名空间，杜绝跨板串网
+    by_board = {}
+    for bkey, title, dom in page_doms:
+        by_board.setdefault(bkey, []).append((title, dom))
+    root_of = {}     # (bkey, tok) -> (bkey, root)
+    groups = {}      # (bkey, root) -> [names]
+    counts = {}      # tok -> count
+    for bkey, bp in by_board.items():
+        b_root, b_groups = build_alias_groups(
+            v for _t, d in bp for v in d.values())
+        for name, root in b_root.items():
+            root_of[(bkey, name)] = (bkey, root)
+        for root, names in b_groups.items():
+            groups[(bkey, root)] = names
+        for _t, d in bp:
+            for net in d.values():
+                for tok in net_tokens(net):
+                    counts[tok] = counts.get(tok, 0) + 1
     # 显式声明的板间连接器桥（--link "板A:H2<->板B:H3"）：跨板默认不连通
     _trace_apply_board_bridges(db, root_of, groups, board_bridges or [])
-    net_index = {}
-    for _b, title, dom in page_doms:
+    net_index = {}   # net_key -> {(bkey, title): set(des_upper)}
+    for bkey, title, dom in page_doms:
         for (des, pin), net in dom.items():
             if not net:
                 continue
             for tok in net_tokens(net):
-                r = root_of.get(tok, tok)
+                r = root_of.get((bkey, tok), (bkey, tok))
                 net_index.setdefault(r, {}).setdefault(
-                    title, set()).add(des.upper())
+                    (bkey, title), set()).add(des.upper())
 
     start = args.designator.upper()
     if start not in des_locs:
         out(f"未找到 {args.designator}")
         sys.exit(2)
-    visited_des = {start}
+    # BFS 节点以 (bkey, des) 为键，避免不同板同位号（如板A的R1与板B的R1）串跳
+    start_nodes = sorted({(bkey, start) for _t, _s, bkey in des_locs[start]})
+    visited_nodes = set(start_nodes)
     visited_net = set()
-    frontier = [start]
-    hops = {start: 0}
-    edges = []   # (net, from_des, to_des)
+    frontier = list(start_nodes)
+    hops = {n: 0 for n in start_nodes}
+    edges = []   # (net_key, from_des, to_des)
 
     while frontier:
-        cur = frontier.pop(0)
-        if hops[cur] >= args.depth:
+        cur_b, cur = frontier.pop(0)
+        if hops[(cur_b, cur)] >= args.depth:
             continue
         cur_nets = set()
-        for sheet_title, sch in des_locs.get(cur, []):
+        for sheet_title, _sch, bkey in des_locs.get(cur, []):
+            if bkey != cur_b:
+                continue
             for nm, e in net_index.items():
-                if sheet_title in e and cur in e[sheet_title]:
+                if (bkey, sheet_title) in e and cur in e[(bkey, sheet_title)]:
                     cur_nets.add(nm)
         for nm in sorted(cur_nets):
             if nm in visited_net:
                 continue
             if args.no_power and any(is_power_net(t)
-                                     for t in groups.get(nm, [nm])):
+                                     for t in groups.get(nm, [nm[1]])):
                 continue
             visited_net.add(nm)
-            for sheet_title, des_set in net_index[nm].items():
+            for (nb, _sheet_title), des_set in net_index[nm].items():
                 for nxt in sorted(des_set):
-                    if nxt.upper() in visited_des:
+                    node = (nb, nxt.upper())
+                    if node in visited_nodes:
                         continue
-                    visited_des.add(nxt.upper())
-                    hops[nxt.upper()] = hops[cur] + 1
+                    visited_nodes.add(node)
+                    hops[node] = hops[(cur_b, cur)] + 1
                     edges.append((nm, cur, nxt.upper()))
-                    frontier.append(nxt.upper())
+                    frontier.append(node)
 
     def _label(r):
-        return pick_primary_name(groups.get(r, [r]), counts)
+        return pick_primary_name(groups.get(r, [r[1]]), counts)
 
     def _names(r):
-        return net_names_label(groups.get(r, [r]))
+        return net_names_label(groups.get(r, [r[1]]))
 
+    # 汇总到达元件（若同位号在多板命中取最小跳数）
+    des_min_hop = {}
+    for (_b, d), h in hops.items():
+        if d not in des_min_hop or h < des_min_hop[d]:
+            des_min_hop[d] = h
     rows = [{"designator": d,
-             "hops": hops[d],
+             "hops": des_min_hop[d],
              "nets": sorted({_label(nm) for nm, f, t in edges
                              if t == d or f == d})}
-            for d in sorted(visited_des, key=lambda x: (hops[x], x))]
+            for d in sorted(des_min_hop, key=lambda x: (des_min_hop[x], x))]
     if args.json:
         outj({"start": start, "edges": [
             {"net": _label(nm), "from": f, "to": t} for nm, f, t in edges],
@@ -5242,17 +5341,17 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
         out(f"  [{_names(nm)}] {f} -> {t}")
     out("== 到达的元件 ==")
     for r in rows:
-        locs = ",".join(f"{s}({sn.get(sch, ('?','?'))[1]})"
-                        for s, sch in des_locs.get(r["designator"], []))
+        locs = ",".join(f"{s}({sn.get(sch, (sch or '?', sch or '?'))[1]})"
+                        for s, sch, _b in des_locs.get(r["designator"], []))
         out(f"  跳{r['hops']}  {r['designator']:10s}  {locs}")
 
 
 
 def _trace_multi(dbs, args):
-    """多工程链路追踪：各工程独立建网络索引；--link 指定连接器对作为跨工程桥。
+    """多工程链路追踪：各工程独立建网络索引（工程内亦按板隔离）；--link 指定连接器对作为跨工程桥。
     --link 格式: 工程索引:设计符<->工程索引:设计符（如 0:H2<->1:H2）。
     未指定 --link 时仅提示，不做跨工程合并（网络名跨工程不自动匹配）。"""
-    # 1) 各工程建索引
+    # 1) 各工程建索引（按板隔离命名空间）
     per = []   # [{net_index, des_locs, sn}]
     for di, db in enumerate(dbs):
         page_doms = []
@@ -5268,20 +5367,35 @@ def _trace_multi(dbs, args):
                 continue
             comp_pins, wires, pt_wires, endp = pinc
             dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
-            page_doms.append((_board_of(db, sch), title, dom))
+            bkey = _board_of(db, sch)
+            page_doms.append((bkey, title, dom))
             for c in sheet["components"]:
                 if c.get("designator"):
                     des_locs.setdefault(c["designator"].upper(), []).append((title, sch))
-        root_of, groups, _members, _pages, counts = _global_net_index(page_doms)
+        by_board = {}
+        for bkey, title, dom in page_doms:
+            by_board.setdefault(bkey, []).append((title, dom))
+        root_of, groups, counts = {}, {}, {}
+        for bkey, bp in by_board.items():
+            b_root, b_groups = build_alias_groups(
+                v for _t, d in bp for v in d.values())
+            for name, root in b_root.items():
+                root_of[(bkey, name)] = (bkey, root)
+            for root, names in b_groups.items():
+                groups[(bkey, root)] = names
+            for _t, d in bp:
+                for net in d.values():
+                    for tok in net_tokens(net):
+                        counts[tok] = counts.get(tok, 0) + 1
         net_index = {}
-        for _b, title, dom in page_doms:
+        for bkey, title, dom in page_doms:
             for (des, pin), net in dom.items():
                 if not net:
                     continue
                 for tok in net_tokens(net):
-                    r = root_of.get(tok, tok)
+                    r = root_of.get((bkey, tok), (bkey, tok))
                     net_index.setdefault(r, {}).setdefault(
-                        title, set()).add(des.upper())
+                        (bkey, title), set()).add(des.upper())
         per.append({"net_index": net_index, "des_locs": des_locs,
                     "sn": db.schem_map(), "groups": groups,
                     "counts": counts})
@@ -5342,8 +5456,9 @@ def _trace_multi(dbs, args):
         p = per[di]
         cur_nets = set()
         for sheet_title, sch in p["des_locs"].get(cur, []):
+            bkey = _board_of(dbs[di], sch)
             for nm, e in p["net_index"].items():
-                if sheet_title in e and cur in e[sheet_title]:
+                if (bkey, sheet_title) in e and cur in e[(bkey, sheet_title)]:
                     cur_nets.add(nm)
         for nm in sorted(cur_nets):
             nk = (di, nm)
@@ -5351,17 +5466,17 @@ def _trace_multi(dbs, args):
                 continue
             if args.no_power and any(
                     is_power_net(t)
-                    for t in per[dst_i]["groups"].get(nm2, [nm2])):
+                    for t in p["groups"].get(nm, [nm[1]])):
                 continue
             visited_net.add(nk)
-            for sheet_title, des_set in p["net_index"][nm].items():
+            for (_nb, sheet_title), des_set in p["net_index"][nm].items():
                 for nxt in sorted(des_set):
                     k = gkey(di, nxt)
                     if k in visited:
                         continue
                     visited.add(k)
                     hops[k] = hop + 1
-                    _lbl = net_names_label(p["groups"].get(nm, [nm]))
+                    _lbl = net_names_label(p["groups"].get(nm, [nm[1]]))
                     edges.append((f"工程{di}:{_lbl}", f"{cur}", f"{nxt}"))
                     frontier.append((k, hop + 1))
         # 跨工程桥（双向：当前侧可能是 des_a 或 des_b，--link 写法两种都支持）
@@ -5377,23 +5492,27 @@ def _trace_multi(dbs, args):
             # 查源侧连接器所在网络 -> 桥到目标侧同网络
             b_net = set()
             for sheet_title, sch in per[src_i]["des_locs"].get(src_des, []):
+                bkey = _board_of(dbs[src_i], sch)
                 for nm, e in per[src_i]["net_index"].items():
-                    if sheet_title in e and src_des in e[sheet_title]:
+                    if (bkey, sheet_title) in e and src_des in e[(bkey, sheet_title)]:
                         b_net.add(nm)
             for nm in b_net:
-                src_names = set(per[src_i]["groups"].get(nm, [nm]))
+                src_names = set(per[src_i]["groups"].get(nm, [nm[1]]))
                 # 连接器桥只导通同名网络（引脚对齐：TEMP_IN_SCLK<->TEMP_IN_SCLK）；
                 # 有别名时按"组内名字有交集"判断。
                 for sheet_title, sch in per[dst_i]["des_locs"].get(dst_des, []):
+                    bkey2 = _board_of(dbs[dst_i], sch)
                     for nm2, e in per[dst_i]["net_index"].items():
-                        if not (set(per[dst_i]["groups"].get(nm2, [nm2]))
+                        if not (set(per[dst_i]["groups"].get(nm2, [nm2[1]]))
                                 & src_names):
                             continue
-                        if sheet_title in e and dst_des in e[sheet_title]:
+                        if (bkey2, sheet_title) in e and dst_des in e[(bkey2, sheet_title)]:
                             nk = (dst_i, nm2)
                             if nk in visited_net:
                                 continue
-                            if args.no_power and is_power_net(nm2):
+                            if args.no_power and any(
+                                    is_power_net(t)
+                                    for t in per[dst_i]["groups"].get(nm2, [nm2[1]])):
                                 continue
                             visited_net.add(nk)
                             for st2, ds2 in e.items():
@@ -5404,9 +5523,9 @@ def _trace_multi(dbs, args):
                                     visited.add(k)
                                     hops[k] = hop + 1
                                     _l1 = net_names_label(
-                                        per[src_i]["groups"].get(nm, [nm]))
+                                        per[src_i]["groups"].get(nm, [nm[1]]))
                                     _l2 = net_names_label(
-                                        per[dst_i]["groups"].get(nm2, [nm2]))
+                                        per[dst_i]["groups"].get(nm2, [nm2[1]]))
                                     edges.append(
                                         (f"桥{_l1}->{_l2}",
                                          f"工程{src_i}:{src_des}", f"{nxt}"))
