@@ -2145,7 +2145,8 @@ class Epro2DB(SchemaBackend):
     def cbb_instances(self):
         """V3 复用块实例唯一精确映射（INSTANCE 文档）：
         {(母图页uuid, 实例cid): {"src": 模板页uuid,
-                                  "members": {模板元件cid: 母图位号}}}
+                                  "members": {模板元件cid: 母图位号},
+                                  "member_attrs": {模板元件cid: 覆盖属性dict}}}
         INSTANCE uuid 编码 = `<sch>_$<母图页>~<实例cid>_$<模板页>`；
         INSTANCE_ATTR.id = 模板页内元件 cid，值.Designator = 母图位号
         （实测 22/22 全中）。这是立创EDA 自身的展开对应关系，唯一无需推断。"""
@@ -2162,15 +2163,23 @@ class Epro2DB(SchemaBackend):
                 inst_cid = parts[1].split("~", 1)[1]
                 src = parts[2]
                 members = {}
+                member_attrs = {}
                 for ln in self._iter_doc_lines(u):
                     if '"INSTANCE_ATTR"' not in ln[:24]:
                         continue
                     h = self._jl(ln.partition("||")[0])
                     b = self._jl(ln.partition("||")[2].rstrip("|"))
-                    if h and b and b.get("Designator"):
-                        members[h.get("id")] = b["Designator"]
+                    if h and isinstance(b, dict):
+                        cid_m = h.get("id")
+                        if cid_m:
+                            member_attrs.setdefault(cid_m, {}).update(b)
+                            if b.get("Designator"):
+                                members[cid_m] = b["Designator"]
                 if src:
-                    idx[(page, inst_cid)] = {"src": src, "members": members}
+                    idx[(page, inst_cid)] = {
+                        "src": src, "members": members,
+                        "member_attrs": member_attrs,
+                    }
             self._cbb_inst_idx = idx
         return idx
 
@@ -2428,7 +2437,8 @@ class Eprj3DB(SchemaBackend):
         INSTANCE_ATTR.id = 模板页内元件 cid，
         INSTANCE_ATTR.Designator = 母图位号。
         返回 ``{(母图页uuid, 实例cid): {"src": 模板页uuid,
-        "members": {模板元件cid: 母图位号}}}``。
+        "members": {模板元件cid: 母图位号},
+        "member_attrs": {模板元件cid: 覆盖属性dict}}}``。
         """
         if self._cbb_inst_idx is not None:
             return self._cbb_inst_idx
@@ -2444,12 +2454,19 @@ class Eprj3DB(SchemaBackend):
             if not src:
                 continue
             members = {}
+            member_attrs = {}
             for h, b in d["records"]:
                 if h.get("type") != "INSTANCE_ATTR":
                     continue
-                if isinstance(b, dict) and b.get("Designator"):
-                    members[h.get("id")] = b["Designator"]
-            idx[(page, inst_cid)] = {"src": src, "members": members}
+                if isinstance(b, dict):
+                    cid_m = h.get("id")
+                    if cid_m:
+                        member_attrs.setdefault(cid_m, {}).update(b)
+                        if b.get("Designator"):
+                            members[cid_m] = b["Designator"]
+            idx[(page, inst_cid)] = {
+                "src": src, "members": members, "member_attrs": member_attrs,
+            }
         self._cbb_inst_idx = idx
         return idx
 
@@ -3997,6 +4014,101 @@ def _resolve_cbb_target(db, sig, val, pin_names=None):
     return None
 
 
+def _resolve_cbb_instance(db, self_uuid, des, cid, sym_uuid, pin_names,
+                          sig, inst_map):
+    """解析单个 CBB 实例（symbol_type=17）到模板页 uuid 与成员覆盖映射。
+
+    4 级解析链（与 _expand_cbb / cmd_bom 共享同一真源）：
+      1) --cbb-map 显式指定；
+      2) V3/V4 INSTANCE 文档（母图页+实例cid -> 模板页）；
+      3) 后端原生符号映射（.epro symbols.title / .epro2 docType=17 / .eprj2 blockSymbols）；
+      4) 端口名集合唯一匹配（仅唯一候选自动采用，多候选告警跳过）。
+    返回 ``(tmpl_uuid_or_None, members_dict, member_attrs_dict, match_level)``，
+    ``match_level`` 为 1/2/3/4（未命中时为 0）。"""
+    if not pin_names:
+        return None, {}, {}, 0
+    tmpl = None
+    members = {}
+    member_attrs = {}
+    level = 0
+    explicit = _CBB_MAP.get(des)
+    if explicit:
+        tmpl = _resolve_cbb_target(db, sig, explicit)
+        if tmpl is None:
+            _record_cbb_issue(db, "CBB_EXPLICIT_TARGET_UNAVAILABLE",
+                              page=self_uuid, instance=des, target=explicit)
+            wk = ("cbb_badmap", des, explicit)
+            if wk not in _WARN_ONCE:
+                _WARN_ONCE.add(wk)
+                print(f"[lceda_reader] CBB {des}: --cbb-map 指定的页 "
+                      f"{explicit!r} 不存在", file=sys.stderr)
+            return None, {}, {}, 0
+        level = 1
+    if tmpl is None:
+        # ② V3/V4 INSTANCE 文档：母图页+实例cid -> 模板页（唯一精确）
+        info = inst_map.get((self_uuid, cid))
+        if info and info.get("src"):
+            source = info["src"]
+            if source in sig:
+                tmpl = source
+                members = info.get("members") or {}
+                member_attrs = info.get("member_attrs") or {}
+                level = 2
+            else:
+                _record_cbb_issue(db, "CBB_INSTANCE_TARGET_UNAVAILABLE",
+                                  page=self_uuid, instance=des, target=source,
+                                  member_overrides_applied=False,
+                                  resolution="try_existing_mapping_chain")
+                # 导出可保留指向已不存在模板的 INSTANCE。它不是有效的
+                # 精确映射；不得把旧模板成员覆盖套到后续选中的另一个模板。
+                # 后续仍按既有原生映射/唯一端口匹配规则查找，不猜对应关系。
+                wk = ("cbb_stale_instance", str(db.path), self_uuid,
+                      cid, source)
+                if wk not in _WARN_ONCE:
+                    _WARN_ONCE.add(wk)
+                    print(f"[lceda_reader] 警告: CBB {des} 的 INSTANCE 引用"
+                          f"模板页 {source} 不存在或不是原理图页；"
+                          "未使用该成员位号覆盖，继续检查原生映射/唯一端口匹配",
+                          file=sys.stderr)
+    if tmpl is None:
+        # ③ 后端原生符号映射（.epro symbols.title / .epro2 docType=17 /
+        #    同目录 .eprj2 structure.blockSymbols）
+        mapped = db.cbb_symbol_board_map().get(sym_uuid or "") if sym_uuid else None
+        if mapped is None and sym_uuid:
+            mapped = _cbb_symbol_map(db).get(sym_uuid)
+        if mapped:
+            tmpl = _resolve_cbb_target(db, sig, mapped, pin_names=pin_names)
+            if tmpl is not None:
+                level = 3
+    if tmpl is None:
+        # ④ 端口名集合匹配（兜底）：仅唯一候选自动采用——副本页内容
+        #    可能不同（指纹不含连线），不做等价/多数决假设
+        cands = [u for u, v in sig.items()
+                 if v[0] == pin_names and u != self_uuid]
+        if len(cands) == 1:
+            tmpl = cands[0]
+            level = 4
+        elif len(cands) > 1:
+            names = sorted(sig[u][2] for u in cands)
+            _record_cbb_issue(db, "CBB_TEMPLATE_AMBIGUOUS", page=self_uuid,
+                              instance=des, candidates=names)
+            wk = ("cbb_ambig", des)
+            if wk not in _WARN_ONCE:
+                _WARN_ONCE.add(wk)
+                print(f"[lceda_reader] CBB {des}: 端口匹配到多个候选模板 "
+                      f"{names}，无法唯一确定，未展开；请用 --cbb-map "
+                      f"{des}=<页名> 指定", file=sys.stderr)
+        else:
+            _record_cbb_issue(db, "CBB_TEMPLATE_NOT_FOUND", page=self_uuid,
+                              instance=des)
+            wk = ("cbb_nomatch", des, tuple(sorted(pin_names)))
+            if wk not in _WARN_ONCE:
+                _WARN_ONCE.add(wk)
+                print(f"[lceda_reader] CBB {des}: 未找到端口集匹配的"
+                      f"模板页，未展开", file=sys.stderr)
+    return tmpl, members, member_attrs, level
+
+
 def _expand_cbb(db, sheet, comp_pins, result, depth=0):
     """CBB（复用块，symbol_type=17）展开：模板页内部连通域按"端口名"映射
     进实例引脚所在网络。
@@ -4034,80 +4146,9 @@ def _expand_cbb(db, sheet, comp_pins, result, depth=0):
             sym_uuid_of[c["designator"]] = c.get("symbol_uuid")
     inst_map = db.cbb_instances() if hasattr(db, "cbb_instances") else {}
     for des, pin_names in sorted(insts.items()):
-        if not pin_names:
-            continue
-        tmpl = None
-        members = {}
-        explicit = _CBB_MAP.get(des)
-        if explicit:
-            tmpl = _resolve_cbb_target(db, sig, explicit)
-            if tmpl is None:
-                _record_cbb_issue(db, "CBB_EXPLICIT_TARGET_UNAVAILABLE",
-                                  page=self_uuid, instance=des, target=explicit)
-                wk = ("cbb_badmap", des, explicit)
-                if wk not in _WARN_ONCE:
-                    _WARN_ONCE.add(wk)
-                    print(f"[lceda_reader] CBB {des}: --cbb-map 指定的页 "
-                          f"{explicit!r} 不存在", file=sys.stderr)
-                continue
-        if tmpl is None:
-            # ② V3 INSTANCE 文档：母图页+实例cid -> 模板页（唯一精确）
-            info = inst_map.get((self_uuid, cid_of.get(des)))
-            if info and info.get("src"):
-                source = info["src"]
-                if source in sig:
-                    tmpl = source
-                    members = info.get("members") or {}
-                else:
-                    _record_cbb_issue(db, "CBB_INSTANCE_TARGET_UNAVAILABLE",
-                                      page=self_uuid, instance=des, target=source,
-                                      member_overrides_applied=False,
-                                      resolution="try_existing_mapping_chain")
-                    # 导出可保留指向已不存在模板的 INSTANCE。它不是有效的
-                    # 精确映射；不得把旧模板成员覆盖套到后续选中的另一个模板。
-                    # 后续仍按既有原生映射/唯一端口匹配规则查找，不猜对应关系。
-                    wk = ("cbb_stale_instance", str(db.path), self_uuid,
-                          cid_of.get(des), source)
-                    if wk not in _WARN_ONCE:
-                        _WARN_ONCE.add(wk)
-                        print(f"[lceda_reader] 警告: CBB {des} 的 INSTANCE 引用"
-                              f"模板页 {source} 不存在或不是原理图页；"
-                              "未使用该成员位号覆盖，继续检查原生映射/唯一端口匹配",
-                              file=sys.stderr)
-        if tmpl is None:
-            # ③ 后端原生符号映射（.epro symbols.title / .epro2 docType=17 /
-            #    同目录 .eprj2 structure.blockSymbols）
-            su = sym_uuid_of.get(des)
-            mapped = db.cbb_symbol_board_map().get(su or "") if su else None
-            if mapped is None and su:
-                mapped = _cbb_symbol_map(db).get(su)
-            if mapped:
-                tmpl = _resolve_cbb_target(db, sig, mapped, pin_names=pin_names)
-        if tmpl is None:
-            # ④ 端口名集合匹配（兜底）：仅唯一候选自动采用——副本页内容
-            #    可能不同（指纹不含连线），不做等价/多数决假设
-            cands = [u for u, v in sig.items()
-                     if v[0] == pin_names and u != self_uuid]
-            if len(cands) == 1:
-                tmpl = cands[0]
-            elif len(cands) > 1:
-                names = sorted(sig[u][2] for u in cands)
-                _record_cbb_issue(db, "CBB_TEMPLATE_AMBIGUOUS", page=self_uuid,
-                                  instance=des, candidates=names)
-                wk = ("cbb_ambig", des)
-                if wk not in _WARN_ONCE:
-                    _WARN_ONCE.add(wk)
-                    print(f"[lceda_reader] CBB {des}: 端口匹配到多个候选模板 "
-                          f"{names}，无法唯一确定，未展开；请用 --cbb-map "
-                          f"{des}=<页名> 指定", file=sys.stderr)
-            else:
-                _record_cbb_issue(db, "CBB_TEMPLATE_NOT_FOUND", page=self_uuid,
-                                  instance=des)
-                wk = ("cbb_nomatch", des, tuple(sorted(pin_names)))
-                if wk not in _WARN_ONCE:
-                    _WARN_ONCE.add(wk)
-                    print(f"[lceda_reader] CBB {des}: 未找到端口集匹配的"
-                          f"模板页，未展开", file=sys.stderr)
+        tmpl, members, _mattrs, _lvl = _resolve_cbb_instance(
+            db, self_uuid, des, cid_of.get(des), sym_uuid_of.get(des),
+            pin_names, sig, inst_map)
         if not tmpl:
             continue
         t_dom = _cbb_dom(db, tmpl)
@@ -5280,6 +5321,33 @@ def cmd_trace(db_or_dbs, args):
     # 多工程：构建 网络->元件 索引（按工程隔离），--link 指定桥
     return _trace_multi(dbs, args)
 
+def _trace_match_board_bkeys(db, board_arg, sheet_meta):
+    """把 trace --board 映射到规范 bkey 集合（兼容 4 种后端）。
+
+    优先匹配含原理图页的 schematic display/name/uuid/bkey（忽略首尾空白、
+    不区分大小写），未命中时回退匹配页标题块 @Board Name。
+    返回 ``(matched_bkeys, avail_names)``。"""
+    sn = db.schem_map()
+    avail = sorted({
+        (sn.get(sch, ("", ""))[0] or sn.get(sch, ("", ""))[1] or str(bkey))
+        for sch, bkey, _ba in sheet_meta if bkey
+    })
+    ab = (board_arg or "").strip().lower()
+    if not ab:
+        return None, avail
+    by_sch = set()
+    for sch, bkey, _ba in sheet_meta:
+        disp, name = sn.get(sch, ("", ""))
+        cands = [disp, name, str(sch or ""), str(bkey or "")]
+        if any((c or "").strip().lower() == ab for c in cands):
+            by_sch.add(bkey)
+    if by_sch:
+        return by_sch, avail
+    by_attr = {bkey for _sch, bkey, ba in sheet_meta
+               if (ba or "").strip().lower() == ab}
+    return by_attr, avail
+
+
 def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     """单工程链路追踪（按板严格隔离命名空间）。
 
@@ -5288,7 +5356,10 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     """
     sn = db.schem_map()
     dev = db.device_map()
-    page_doms = []   # [(bkey, title, dom)]
+    real_only = bool(getattr(args, "real_only", False))
+    board_arg = getattr(args, "board", None)
+    page_doms = []   # [(bkey, title, dom, real_des_set)]
+    sheet_meta = []  # [(sch, bkey, board_attr)]
     des_locs = {}    # designator -> [(title, sch, bkey)]
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
@@ -5304,7 +5375,10 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
         _bk = _board_of(db, sch)
         bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
-        page_doms.append((bkey, title, dom))
+        real_des = {c["designator"].upper()
+                    for c in sheet["components"] if c.get("designator")}
+        page_doms.append((bkey, title, dom, real_des))
+        sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
         for c in sheet["components"]:
             if c.get("designator"):
                 des_locs.setdefault(c["designator"].upper(),
@@ -5320,7 +5394,7 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
                     locs.append(loc)
     # 按板独立建别名闭包，所有网络键均带 (bkey, root) 命名空间，杜绝跨板串网
     by_board = {}
-    for bkey, title, dom in page_doms:
+    for bkey, title, dom, _rdes in page_doms:
         by_board.setdefault(bkey, []).append((title, dom))
     root_of = {}     # (bkey, tok) -> (bkey, root)
     groups = {}      # (bkey, root) -> [names]
@@ -5339,21 +5413,39 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     # 显式声明的板间连接器桥（--link "板A:H2<->板B:H3"）：跨板默认不连通
     _trace_apply_board_bridges(db, root_of, groups, board_bridges or [])
     net_index = {}   # net_key -> {(bkey, title): set(des_upper)}
-    for bkey, title, dom in page_doms:
+    for bkey, title, dom, real_des in page_doms:
         for (des, pin), net in dom.items():
             if not net:
+                continue
+            du = des.upper()
+            # --real-only 过滤内部合成节点（PORT*/SHORT*），保留真实器件与 CBB 子器件；
+            # 连通域与别名闭包已在完整图上算完，此处仅裁剪 BFS/输出节点。
+            if real_only and "." not in du and du not in real_des and du.startswith(("PORT", "SHORT")):
                 continue
             for tok in net_tokens(net):
                 r = root_of.get((bkey, tok), (bkey, tok))
                 net_index.setdefault(r, {}).setdefault(
-                    (bkey, title), set()).add(des.upper())
+                    (bkey, title), set()).add(du)
+
+    matched_bkeys = None
+    if board_arg:
+        matched_bkeys, avail = _trace_match_board_bkeys(db, board_arg, sheet_meta)
+        if not matched_bkeys:
+            out(f"--board 未找到板 {board_arg!r}（本工程可用板: {', '.join(avail)}）")
+            sys.exit(2)
 
     start = args.designator.upper()
     if start not in des_locs:
         out(f"未找到 {args.designator}")
         sys.exit(2)
     # BFS 节点以 (bkey, des) 为键，避免不同板同位号（如板A的R1与板B的R1）串跳
-    start_nodes = sorted({(bkey, start) for _t, _s, bkey in des_locs[start]})
+    start_nodes = sorted({
+        (bkey, start) for _t, _s, bkey in des_locs[start]
+        if matched_bkeys is None or bkey in matched_bkeys
+    })
+    if not start_nodes:
+        out(f"板 {board_arg!r} 中未找到 {args.designator}")
+        sys.exit(2)
     visited_nodes = set(start_nodes)
     visited_net = set()
     frontier = list(start_nodes)
@@ -5394,9 +5486,11 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     def _names(r):
         return net_names_label(groups.get(r, [r[1]]))
 
-    # 汇总到达元件（若同位号在多板命中取最小跳数）
+    # 汇总到达元件（若同位号在多板命中取最小跳数，并记录实际到达的板集合）
     des_min_hop = {}
-    for (_b, d), h in hops.items():
+    reached_boards = {}
+    for (b, d), h in hops.items():
+        reached_boards.setdefault(d, set()).add(b)
         if d not in des_min_hop or h < des_min_hop[d]:
             des_min_hop[d] = h
     rows = [{"designator": d,
@@ -5414,8 +5508,10 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
         out(f"  [{_names(nm)}] {f} -> {t}")
     out("== 到达的元件 ==")
     for r in rows:
+        rb = reached_boards.get(r["designator"], set())
         locs = ",".join(f"{s}({sn.get(sch, (sch or '?', sch or '?'))[1]})"
-                        for s, sch, _b in des_locs.get(r["designator"], []))
+                        for s, sch, b in des_locs.get(r["designator"], [])
+                        if b in rb)
         out(f"  跳{r['hops']}  {r['designator']:10s}  {locs}")
 
 
@@ -5424,10 +5520,13 @@ def _trace_multi(dbs, args):
     """多工程链路追踪：各工程独立建网络索引（工程内亦按板隔离）；--link 指定连接器对作为跨工程桥。
     --link 格式: 工程索引:设计符<->工程索引:设计符（如 0:H2<->1:H2）。
     未指定 --link 时仅提示，不做跨工程合并（网络名跨工程不自动匹配）。"""
+    real_only = bool(getattr(args, "real_only", False))
+    board_arg = getattr(args, "board", None)
     # 1) 各工程建索引（按板隔离命名空间）
-    per = []   # [{net_index, des_locs, sn}]
+    per = []   # [{net_index, des_locs, sn, matched_bkeys, avail}]
     for di, db in enumerate(dbs):
         page_doms = []
+        sheet_meta = []
         des_locs = {}
         for uuid, title, sch, dt in db.sheets():
             if dt != 1:
@@ -5442,7 +5541,10 @@ def _trace_multi(dbs, args):
             dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
             _bk = _board_of(db, sch)
             bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
-            page_doms.append((bkey, title, dom))
+            real_des = {c["designator"].upper()
+                        for c in sheet["components"] if c.get("designator")}
+            page_doms.append((bkey, title, dom, real_des))
+            sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
             for c in sheet["components"]:
                 if c.get("designator"):
                     des_locs.setdefault(c["designator"].upper(), []).append((title, sch, bkey))
@@ -5454,7 +5556,7 @@ def _trace_multi(dbs, args):
                     if loc not in locs:
                         locs.append(loc)
         by_board = {}
-        for bkey, title, dom in page_doms:
+        for bkey, title, dom, _rdes in page_doms:
             by_board.setdefault(bkey, []).append((title, dom))
         root_of, groups, counts = {}, {}, {}
         for bkey, bp in by_board.items():
@@ -5469,17 +5571,21 @@ def _trace_multi(dbs, args):
                     for tok in net_tokens(net):
                         counts[tok] = counts.get(tok, 0) + 1
         net_index = {}
-        for bkey, title, dom in page_doms:
+        for bkey, title, dom, real_des in page_doms:
             for (des, pin), net in dom.items():
                 if not net:
+                    continue
+                du = des.upper()
+                if real_only and "." not in du and du not in real_des and du.startswith(("PORT", "SHORT")):
                     continue
                 for tok in net_tokens(net):
                     r = root_of.get((bkey, tok), (bkey, tok))
                     net_index.setdefault(r, {}).setdefault(
-                        (bkey, title), set()).add(des.upper())
+                        (bkey, title), set()).add(du)
+        mb, avail = _trace_match_board_bkeys(db, board_arg, sheet_meta)
         per.append({"net_index": net_index, "des_locs": des_locs,
                     "sn": db.schem_map(), "groups": groups,
-                    "counts": counts})
+                    "counts": counts, "matched_bkeys": mb, "avail": avail})
 
     # 2) --link 解析连接器对。三种写法：
     #      「工程索引:设计符 <-> 工程索引:设计符」             跨工程（向后兼容）
@@ -5572,14 +5678,23 @@ def _trace_multi(dbs, args):
     def gkey(di, bkey, des):
         return (di, bkey, des)
 
+    if board_arg and not any(p["matched_bkeys"] for p in per):
+        avail = sorted({a for p in per for a in p["avail"]})
+        out(f"--board 未找到板 {board_arg!r}（可用板: {', '.join(avail)}）")
+        sys.exit(2)
+
     start = args.designator.upper()
     start_nodes = sorted({
         gkey(di, bkey, start)
         for di, p in enumerate(per)
         for _t, _s, bkey in p["des_locs"].get(start, [])
+        if p["matched_bkeys"] is None or bkey in p["matched_bkeys"]
     })
     if not start_nodes:
-        out(f"未找到 {args.designator}")
+        if board_arg:
+            out(f"板 {board_arg!r} 中未找到 {args.designator}")
+        else:
+            out(f"未找到 {args.designator}")
         sys.exit(2)
 
     visited = set(start_nodes)
@@ -6257,62 +6372,228 @@ def cmd_search(db_or_dbs, args):
 
 def cmd_bom(db, args):
     """按器件归并全工程物料；--board 按板过滤；--json 含结构化 value。
-    --bom-only 只保留 Add into BOM=yes 的器件（排除框图符号等）。
-    --board 优先匹配含原理图页的 schematic display_name/name（不区分大小写），
-    未命中时回退匹配页标题块 @Board Name。"""
+    --bom-only 只保留 Add into BOM=yes 的器件（排除框图符号与 DNP 实例）。
+    --board 优先匹配含原理图页的 schematic display_name/name（忽略首尾空白、
+    不区分大小写），未命中时回退匹配页标题块 @Board Name。
+    CBB 实例（symbol_type=17）自动按实例递归展开内部子器件（位号 ``CBB1.R1``），
+    应用 INSTANCE_ATTR 逐实例覆盖（位号/Value/Manufacturer Part/Supplier Part/
+    Add into BOM 等），不输出黑盒符号本身；未指定 --board 时排除被引用或
+    已识别为 CBB 模板的页，显式指定 --board <模板名> 时仍可单独查看模板 BOM。"""
     dev = db.device_map()
     sn = db.schem_map()
     bom = {}
-    ab = (args.board or "").lower()
+    ab = (args.board or "").strip().lower()
     sheets = [s for s in db.sheets() if s[3] == 1]
     active_sch = {s[2] for s in sheets}
+    sheet_info = {u: (t, sch) for u, t, sch, _dt in sheets}
     # 仅在含原理图页的 schematic 中判定原理图名命中，避免空壳 schematic 阻断
     # @Board Name 回退，同时避免跨板复制页残留旧标题块导致本板漏页或串入它板页。
     match_by_sch = bool(ab) and any(
-        ab == (sn.get(sch, ("", ""))[0] or "").lower()
-        or ab == (sn.get(sch, ("", ""))[1] or "").lower()
+        ab == (sn.get(sch, ("", ""))[0] or "").strip().lower()
+        or ab == (sn.get(sch, ("", ""))[1] or "").strip().lower()
         for sch in active_sch
     )
+
+    parsed_sheets = {}
+    for uuid, _title, _sch, _dt in sheets:
+        parsed_sheets[uuid] = parse_sheet(db, uuid)
+
+    # 惰性初始化 CBB 索引：无 CBB 特征的工程零额外开销
+    cbb_ctx = {"init": False, "sig": None, "inst_map": None, "sym_boards": None}
+
+    def _ensure_cbb_ctx():
+        if not cbb_ctx["init"]:
+            cbb_ctx["sig"] = _cbb_sig(db)
+            cbb_ctx["inst_map"] = (
+                db.cbb_instances() if hasattr(db, "cbb_instances") else {}
+            )
+            cbb_ctx["sym_boards"] = {
+                str(v).strip().lower()
+                for v in (db.cbb_symbol_board_map() or {}).values() if v
+            }
+            cbb_ctx["init"] = True
+
+    def _is_cbb_template_sheet(page_uuid):
+        """判定某页是否为 CBB 模板页（用于保护第④级端口匹配不误伤普通页，
+        以及在全工程 BOM 中排除未被实例引用的孤儿/旧副本 CBB 模板页）。"""
+        info = sheet_info.get(page_uuid)
+        if not info:
+            return False
+        title, sch = info
+        _ensure_cbb_ctx()
+        disp, name = sn.get(sch, ("", ""))
+        cands = [disp, name, str(sch or "")]
+        if "::" in str(title or ""):
+            cands.append(str(title).split("::", 1)[0])
+        low_cands = [str(x).strip().lower() for x in cands if x]
+        if any(lc in cbb_ctx["sym_boards"] for lc in low_cands):
+            return True
+        has_ports = page_uuid in cbb_ctx["sig"] and bool(cbb_ctx["sig"][page_uuid][0])
+        if has_ports and any(
+            lc.startswith("_cbb_") or lc.endswith("_cbb")
+            for lc in low_cands
+        ):
+            return True
+        return False
+
+    def _cbb_pin_names(c):
+        sym = symbol_of(db, c)
+        sp = db.symbol_pins(sym) if sym else None
+        if not sp or sp.get("symbol_type") != 17:
+            return None
+        return {p["name"] for p in (sp.get("pins") or []) if p.get("name")}
+
+    def _resolve_comp_cbb(page_uuid, c, pin_names):
+        _ensure_cbb_ctx()
+        tmpl, members, mattrs, level = _resolve_cbb_instance(
+            db, page_uuid, c.get("designator"), c.get("cid"),
+            c.get("symbol_uuid") or symbol_of(db, c),
+            pin_names, cbb_ctx["sig"], cbb_ctx["inst_map"])
+        # 第④级纯端口名匹配若落到普通非模板页，不得在 BOM 中将其当作 CBB 模板
+        # 展开或整页排除（防止正常原理图页器件被改名/剔除）。
+        if tmpl and level == 4 and not _is_cbb_template_sheet(tmpl):
+            return None, {}, {}, 0
+        return tmpl, members, mattrs, level
+
+    # 第一遍：未指定 --board 时，收集被 CBB 实例引用的模板页（递归含嵌套）
+    # 以及孤儿/旧副本 CBB 模板页，全工程 BOM 中统一跳过避免重复计数或污染。
+    excluded_tmpls = set()
+    _MAX_CBB_DEPTH = 16
+
+    def _collect_refs(page_uuid, sheet_obj, depth=0, visited=frozenset()):
+        if depth >= _MAX_CBB_DEPTH or not sheet_obj:
+            return
+        for c in sheet_obj["components"]:
+            if not c.get("designator"):
+                continue
+            pnames = _cbb_pin_names(c)
+            if pnames is None:
+                continue
+            tmpl, _members, _mattrs, _lvl = _resolve_comp_cbb(page_uuid, c, pnames)
+            if tmpl and tmpl not in visited:
+                excluded_tmpls.add(tmpl)
+                t_sheet = parsed_sheets.get(tmpl) or parse_sheet(db, tmpl)
+                _collect_refs(tmpl, t_sheet, depth + 1, visited | {tmpl})
+
+    if not ab:
+        has_cbb_hint = bool(db.cbb_symbol_board_map()) or any(
+            "_cbb" in (sn.get(sch, ("", ""))[0] or "").lower()
+            or "_cbb" in (sn.get(sch, ("", ""))[1] or "").lower()
+            or "_cbb" in str(title or "").lower()
+            for _u, title, sch, _dt in sheets
+        )
+        for uuid, _title, _sch, _dt in sheets:
+            _collect_refs(uuid, parsed_sheets.get(uuid))
+        if has_cbb_hint or excluded_tmpls:
+            for uuid, _title, _sch, _dt in sheets:
+                if _is_cbb_template_sheet(uuid):
+                    excluded_tmpls.add(uuid)
+
+    def _add_bom_comp(c, des, title, board, ov=None):
+        ov = ov or {}
+        c_attrs = c.get("attrs") or {}
+        eff_du = ov.get("Device") or c.get("device_uuid") or ""
+        # BOM 按 Device uuid 归并（器件真源）；无 Device 属性时退化为
+        # Symbol uuid。按 Symbol 归并会把共用符号的不同器件错并成一行。
+        base_key = eff_du or c.get("symbol_uuid") or ""
+        da = db.device_attrs(eff_du) if eff_du else {}
+        eff_add_bom = (
+            ov.get("Add into BOM")
+            or c_attrs.get("Add into BOM")
+            or da.get("Add into BOM")
+            or ""
+        ).strip()
+        # 官方 BOM 规则以 Add into BOM 为准（例如 Add into BOM=yes 但 Convert to PCB=no
+        # 的结构件/线束，或 Value 标 NC 但仍设 Add into BOM=yes 的器件，官方 BOM 均保留）；
+        # 若 INSTANCE_ATTR 显式标 dnp=True，或 Add into BOM 缺失时回退 c["dnp"]。
+        eff_dnp = bool(ov.get("dnp")) or (
+            (eff_add_bom.lower() == "no") if eff_add_bom else bool(c.get("dnp"))
+        )
+        if args.bom_only:
+            if (eff_add_bom and eff_add_bom.lower() != "yes") or eff_dnp:
+                return
+        # 有 INSTANCE_ATTR Value 覆盖，或无 Device uuid 的通用符号（按实例 Value 分行）
+        ov_val = (ov.get("Value") or ("" if eff_du else c_attrs.get("Value") or "")).strip()
+        ov_mpn = (ov.get("Manufacturer Part") or "").strip()
+        ov_sup = (ov.get("Supplier Part") or "").strip()
+        gkey = (base_key, ov_val, ov_mpn, ov_sup, eff_add_bom.lower())
+        e = bom.setdefault(gkey, {"title": "", "device": "", "desc": "",
+                                  "desigs": set(), "sheets": set(),
+                                  "boards": set(), "value": {},
+                                  "supplier": "", "add_bom": ""})
+        e["desigs"].add(des)
+        e["sheets"].add(title)
+        if board:
+            e["boards"].add(board)
+        if base_key in dev:
+            t, d, ds = dev[base_key]
+            e["title"] = t
+            e["device"] = ov_mpn or d
+            e["desc"] = ov_val or ds
+            e["value"] = parse_value(ov_val or ds)
+        else:
+            if ov_mpn and not e["device"]:
+                e["device"] = ov_mpn
+            if ov_val and not e["desc"]:
+                e["desc"] = ov_val
+                e["value"] = parse_value(ov_val)
+        if not e["supplier"]:
+            e["supplier"] = ov_sup or da.get("Supplier Part", "")
+        if not e["add_bom"]:
+            e["add_bom"] = eff_add_bom
+
+    def _emit_sheet_comps(page_uuid, sheet_obj, parent_title, parent_board,
+                          prefix="", members=None, member_attrs=None,
+                          depth=0, visited=frozenset()):
+        if not sheet_obj:
+            return
+        members = members or {}
+        member_attrs = member_attrs or {}
+        for c in sheet_obj["components"]:
+            raw_des = c.get("designator")
+            if not raw_des:
+                continue
+            cid = c.get("cid") or ""
+            mdes = members.get(cid, raw_des) if prefix else raw_des
+            full_des = f"{prefix}.{mdes}" if prefix else mdes
+            pnames = _cbb_pin_names(c)
+            if pnames is not None:
+                if depth < _MAX_CBB_DEPTH:
+                    tmpl, child_members, child_mattrs, _lvl = _resolve_comp_cbb(
+                        page_uuid, c, pnames)
+                    if tmpl and tmpl not in visited:
+                        t_sheet = parsed_sheets.get(tmpl) or parse_sheet(db, tmpl)
+                        if t_sheet is not None:
+                            _emit_sheet_comps(
+                                tmpl, t_sheet, parent_title, parent_board,
+                                prefix=full_des, members=child_members,
+                                member_attrs=child_mattrs,
+                                depth=depth + 1, visited=visited | {tmpl})
+                # symbol_type=17 为复用块黑盒容器，非实际物理物料：已展开则输出
+                # 内部子器件，未解析或达深度上限时不把黑盒符号本身计入 BOM。
+                continue
+            ov = member_attrs.get(cid) if prefix else None
+            _add_bom_comp(c, full_des, parent_title, parent_board, ov=ov)
+
     for uuid, title, sch, dt in sheets:
-        sheet = parse_sheet(db, uuid)
+        if not ab and uuid in excluded_tmpls:
+            continue
+        sheet = parsed_sheets.get(uuid)
         if sheet is None:
             continue
-        board = sheet["attrs"].get("@Board Name", "")
+        board_attr = sheet["attrs"].get("@Board Name", "")
+        disp, name = sn.get(sch, ("", ""))
         if ab:
             if match_by_sch:
-                disp, name = sn.get(sch, ("", ""))
-                if ab != (disp or "").lower() and ab != (name or "").lower():
+                if (
+                    ab != (disp or "").strip().lower()
+                    and ab != (name or "").strip().lower()
+                ):
                     continue
-            elif board.lower() != ab:
+            elif (board_attr or "").strip().lower() != ab:
                 continue
-        for c in sheet["components"]:
-            des = c.get("designator")
-            if not des:
-                continue
-            # BOM 按 Device uuid 归并（器件真源）；无 Device 属性时退化为
-            # Symbol uuid。按 Symbol 归并会把共用符号的不同器件错并成一行。
-            key = c.get("device_uuid") or c.get("symbol_uuid") or ""
-            e = bom.setdefault(key, {"title": "", "device": "", "desc": "",
-                                     "desigs": set(), "sheets": set(),
-                                     "boards": set(), "value": {},
-                                     "supplier": "", "add_bom": ""})
-            e["desigs"].add(des)
-            e["sheets"].add(title)
-            if board:
-                e["boards"].add(board)
-            if key in dev:
-                t, d, ds = dev[key]
-                e["title"] = t
-                e["device"] = d
-                e["desc"] = ds
-                e["value"] = parse_value(ds)
-            du = c.get("device_uuid")
-            if du:
-                da = db.device_attrs(du)
-                if not e["supplier"]:
-                    e["supplier"] = da.get("Supplier Part", "")
-                if not e["add_bom"]:
-                    e["add_bom"] = da.get("Add into BOM", "")
+        board_disp = disp or name or board_attr
+        _emit_sheet_comps(uuid, sheet, title, board_disp)
     rows = []
     for key in sorted(bom):
         e = bom[key]
@@ -7702,8 +7983,12 @@ def main():
     p = sub.add_parser("trace", help="链路追踪：从设计符沿网络BFS展开相连元件")
     p.add_argument("designator")
     p.add_argument("--depth", type=int, default=5)
+    p.add_argument("--board", default=None,
+                   help="限定起始板(优先匹配 schematic 名，未命中时回退 @Board Name)")
     p.add_argument("--no-power", action="store_true",
                    help="跳过电源/地网络(GND/AGND/VCC/3.3V等)")
+    p.add_argument("--real-only", action="store_true",
+                   help="过滤内部合成节点(PORT*/SHORT*)，仅保留真实器件")
     p.add_argument("--link", action="append", default=None,
                    help="连接器桥，可多次。两种写法：\n"
                         "  跨工程:     0:H2<->1:H2  (工程索引:设计符)\n"
@@ -7726,7 +8011,8 @@ def main():
     p.set_defaults(fn=cmd_search)
 
     p = sub.add_parser("bom", help="按器件归并全工程物料清单")
-    p.add_argument("--board", help="按板过滤(@Board Name 或 schematic 名)")
+    p.add_argument("--board",
+                   help="按板过滤(优先匹配 schematic 名，未命中时回退 @Board Name)")
     p.add_argument("--bom-only", action="store_true",
                    help="仅保留 Add into BOM=yes 的器件")
     p.set_defaults(fn=cmd_bom)
