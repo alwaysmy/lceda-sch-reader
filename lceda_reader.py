@@ -2873,6 +2873,7 @@ def _decrypt_cache_path(path):
 
 
 def _prune_decrypt_cache(cache_dir, keep=_DECRYPT_CACHE_MAX):
+    import time
     try:
         items = sorted(
             (os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
@@ -2885,6 +2886,16 @@ def _prune_decrypt_cache(cache_dir, keep=_DECRYPT_CACHE_MAX):
                 os.remove(old)
             except OSError:
                 pass
+        # 顺带清理崩溃残留的孤儿 .lock 文件（>300s）
+        now = time.time()
+        for f in os.listdir(cache_dir):
+            if f.endswith(".lock"):
+                lp = os.path.join(cache_dir, f)
+                try:
+                    if now - os.path.getmtime(lp) > 300.0:
+                        os.remove(lp)
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -2894,11 +2905,14 @@ def _decrypt_new_eprj2(path, use_cache=True):
     算法: AES-128-GCM(key=project_history_<branch>.key, iv=history_data.uuid)
           → gzip 解压 → V3 epru 明文。
     默认按 (abspath, mtime_ns, size) 命中本地缓存，并使用 ZIP_STORED
-    避免对几十 MB 明文二次压缩/解压；传 use_cache=False (--no-cache)
-    则退回进程退出自动清理的临时目录。
+    避免对几十 MB 明文二次压缩/解压；并发首读通过跨进程锁文件串行化，
+    防止重复解密与替换竞态；传 use_cache=False (--no-cache) 则退回进程
+    退出自动清理的临时目录。
     详见 docs/新版eprj2格式逆向与破解.md。"""
     import tempfile
-    cache_dir = cache_path = None
+    import time
+    cache_dir = cache_path = lock_path = None
+    lock_acquired = False
     if use_cache:
         try:
             cache_dir, cache_path = _decrypt_cache_path(path)
@@ -2906,118 +2920,193 @@ def _decrypt_new_eprj2(path, use_cache=True):
                 print(f"[lceda_reader] 命中解密缓存 → {cache_path}",
                       file=sys.stderr)
                 return cache_path
+            os.makedirs(cache_dir, exist_ok=True)
+            lock_path = cache_path + ".lock"
+            stale_sec = 60.0
+            deadline = time.monotonic() + 75.0
+            while time.monotonic() < deadline:
+                try:
+                    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                    finally:
+                        os.close(fd)
+                    lock_acquired = True
+                    break
+                except FileExistsError:
+                    if _is_valid_decrypt_cache(cache_path):
+                        print(f"[lceda_reader] 等待后命中解密缓存 → {cache_path}",
+                              file=sys.stderr)
+                        return cache_path
+                    try:
+                        if time.time() - os.path.getmtime(lock_path) > stale_sec:
+                            # 先重命名再删，降低并发回收 stale 锁的 TOCTOU 风险
+                            reap = f"{lock_path}.reap.{os.getpid()}"
+                            try:
+                                os.replace(lock_path, reap)
+                                os.unlink(reap)
+                            except OSError:
+                                pass
+                            continue
+                    except OSError:
+                        pass
+                    time.sleep(0.15)
+            # 拿锁后二次校验：可能刚被前一个进程写完
+            if _is_valid_decrypt_cache(cache_path):
+                if lock_acquired and lock_path:
+                    try:
+                        os.unlink(lock_path)
+                    except OSError:
+                        pass
+                    lock_acquired = False
+                print(f"[lceda_reader] 命中解密缓存 → {cache_path}",
+                      file=sys.stderr)
+                return cache_path
+            # 等锁超时仍未拿到锁且缓存仍无效：放弃写共享缓存，回退到进程独享临时目录
+            if not lock_acquired:
+                cache_dir = cache_path = None
         except OSError:
             cache_dir = cache_path = None
 
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-
-    # Step 1: 找分支历史表获取密钥
-    branch_tables = [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name LIKE 'project_history_%'")]
-    key_map = {}
-    for tbl in branch_tables:
-        for row in conn.execute(f"SELECT uuid, key FROM [{tbl}]"):
-            if row[1]:
-                key_map[row[0]] = row[1]
-
-    if not key_map:
-        conn.close()
-        raise UnsupportedFormatError(
-            f"{path}: 新版格式但未找到解密密钥（无 project_history_* 表）")
-
-    # Step 2: 解密全部 blob
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    all_text = []
-    n_empty = n_nokey = 0
-    for buuid_full, bdata in conn.execute(
-            "SELECT uuid, dataStr FROM history_data ORDER BY id"):
-        if not bdata:
-            n_empty += 1
-            continue
-        buuid = buuid_full.split("-")[0]
-        key_hex = key_map.get(buuid)
-        if not key_hex:
-            n_nokey += 1
-            continue
-
-        blob = base64.b64decode(bdata)
-        iv = bytes.fromhex(buuid[:32])
-        key = bytes.fromhex(key_hex)
-
-        aesgcm = AESGCM(key)
-        compressed = aesgcm.decrypt(iv, blob, None)
-        plaintext = gzip.decompress(compressed).decode("utf-8")
-        all_text.append(plaintext)
-
-    if n_empty or n_nokey:
-        print(f"[lceda_reader] 警告: 解密跳过空 blob {n_empty} 个、无密钥 "
-              f"{n_nokey} 个，对应增量段丢失", file=sys.stderr)
-
-    # 工程名与活动分支（projects.name 优先，不误把首块 CBB 板名当工程名）
-    proj_name = None
-    branch_uuid = None
     try:
-        pcols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
-        sel = [c for c in ("name", "branch_uuid") if c in pcols]
-        if sel:
-            prow = conn.execute(
-                f"SELECT {', '.join(sel)} FROM projects LIMIT 1"
-            ).fetchone()
-            if prow:
-                pm = dict(zip(sel, prow))
-                proj_name = pm.get("name") or None
-                branch_uuid = pm.get("branch_uuid") or None
-    except Exception:
-        pass
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
-    # structure 树（按活动 branch_uuid + 最新 ticket/id 选取）
-    st_row = None
-    try:
-        if branch_uuid:
-            st_row = conn.execute(
-                "SELECT structure FROM project_structures "
-                "WHERE branch_uuid=? ORDER BY ticket DESC, id DESC LIMIT 1",
-                (branch_uuid,),
-            ).fetchone()
-        if not st_row:
-            st_row = conn.execute(
-                "SELECT structure FROM project_structures "
-                "ORDER BY ticket DESC, id DESC LIMIT 1"
-            ).fetchone()
-    except Exception:
-        pass
-    conn.close()
+        # Step 1: 找分支历史表获取密钥
+        branch_tables = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name LIKE 'project_history_%'")]
+        key_map = {}
+        for tbl in branch_tables:
+            for row in conn.execute(f"SELECT uuid, key FROM [{tbl}]"):
+                if row[1]:
+                    key_map[row[0]] = row[1]
 
-    if not all_text:
-        raise UnsupportedFormatError(f"{path}: history_data 无可解密内容")
+        if not key_map:
+            conn.close()
+            raise UnsupportedFormatError(
+                f"{path}: 新版格式但未找到解密密钥（无 project_history_* 表）")
 
-    merged = "\n".join(all_text)
+        # Step 2: 解密全部 blob
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        all_text = []
+        n_empty = n_nokey = 0
+        for buuid_full, bdata in conn.execute(
+                "SELECT uuid, dataStr FROM history_data ORDER BY id"):
+            if not bdata:
+                n_empty += 1
+                continue
+            buuid = buuid_full.split("-")[0]
+            key_hex = key_map.get(buuid)
+            if not key_hex:
+                n_nokey += 1
+                continue
 
-    # Step 3: 打包为 .epro2（ZIP_STORED 省去二次 zlib 压缩/解压开销）
-    stem = Path(path).stem
-    pj2 = {"title": proj_name or stem}
+            blob = base64.b64decode(bdata)
+            iv = bytes.fromhex(buuid[:32])
+            key = bytes.fromhex(key_hex)
 
-    if use_cache and cache_dir and cache_path:
+            aesgcm = AESGCM(key)
+            compressed = aesgcm.decrypt(iv, blob, None)
+            plaintext = gzip.decompress(compressed).decode("utf-8")
+            all_text.append(plaintext)
+
+        if n_empty or n_nokey:
+            print(f"[lceda_reader] 警告: 解密跳过空 blob {n_empty} 个、无密钥 "
+                  f"{n_nokey} 个，对应增量段丢失", file=sys.stderr)
+
+        # 工程名与活动分支（projects.name 优先，不误把首块 CBB 板名当工程名）
+        proj_name = None
+        branch_uuid = None
         try:
-            os.makedirs(cache_dir, exist_ok=True)
-            tmp_out = f"{cache_path}.{os.getpid()}.tmp"
-            with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_STORED) as zf:
-                zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
-                zf.writestr(stem + ".epru", merged)
-            os.replace(tmp_out, cache_path)
-            _prune_decrypt_cache(cache_dir)
-            return cache_path
-        except OSError:
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
+            sel = [c for c in ("name", "branch_uuid") if c in pcols]
+            if sel:
+                prow = conn.execute(
+                    f"SELECT {', '.join(sel)} FROM projects LIMIT 1"
+                ).fetchone()
+                if prow:
+                    pm = dict(zip(sel, prow))
+                    proj_name = pm.get("name") or None
+                    branch_uuid = pm.get("branch_uuid") or None
+        except Exception:
             pass
 
-    tmpdir = tempfile.mkdtemp(prefix="lceda_decrypt_")
-    atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
-    outpath = os.path.join(tmpdir, stem + "_decrypted.epro2")
-    with zipfile.ZipFile(outpath, "w", zipfile.ZIP_STORED) as zf:
-        zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
-        zf.writestr(stem + ".epru", merged)
-    return outpath
+        # structure 树（按活动 branch_uuid + 最新 ticket/id 选取）
+        st_row = None
+        try:
+            if branch_uuid:
+                st_row = conn.execute(
+                    "SELECT structure FROM project_structures "
+                    "WHERE branch_uuid=? ORDER BY ticket DESC, id DESC LIMIT 1",
+                    (branch_uuid,),
+                ).fetchone()
+            if not st_row:
+                st_row = conn.execute(
+                    "SELECT structure FROM project_structures "
+                    "ORDER BY ticket DESC, id DESC LIMIT 1"
+                ).fetchone()
+        except Exception:
+            pass
+        conn.close()
+
+        if not all_text:
+            raise UnsupportedFormatError(f"{path}: history_data 无可解密内容")
+
+        merged = "\n".join(all_text)
+
+        # Step 3: 打包为 .epro2（ZIP_STORED 省去二次 zlib 压缩/解压开销）
+        stem = Path(path).stem
+        pj2 = {"title": proj_name or stem}
+
+        if use_cache and cache_dir and cache_path:
+            tmp_out = f"{cache_path}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_STORED) as zf:
+                    zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
+                    zf.writestr(stem + ".epru", merged)
+                replaced = False
+                for delay in (0.0, 0.05, 0.15):
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        os.replace(tmp_out, cache_path)
+                        replaced = True
+                        break
+                    except OSError:
+                        if _is_valid_decrypt_cache(cache_path):
+                            replaced = True
+                            break
+                if replaced:
+                    try:
+                        if os.path.exists(tmp_out):
+                            os.unlink(tmp_out)
+                    except OSError:
+                        pass
+                    _prune_decrypt_cache(cache_dir)
+                    return cache_path
+            except OSError:
+                pass
+            finally:
+                try:
+                    if os.path.exists(tmp_out):
+                        os.unlink(tmp_out)
+                except OSError:
+                    pass
+
+        tmpdir = tempfile.mkdtemp(prefix="lceda_decrypt_")
+        atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
+        outpath = os.path.join(tmpdir, stem + "_decrypted.epro2")
+        with zipfile.ZipFile(outpath, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("project2.json", json.dumps(pj2, ensure_ascii=False))
+            zf.writestr(stem + ".epru", merged)
+        return outpath
+    finally:
+        if lock_acquired and lock_path:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
 
 
 def _sniff_sqlite_backend(path):
@@ -3178,16 +3267,35 @@ def _is_dnp(c):
     return False
 
 
-_NC_VARIANT_RE = re.compile(r"(?:^|[\s_\-])NC(?:$|[\s_\-])", re.I)
+_NC_BOUNDARY = r"[\s_\-/()\[\]（）【】.,;+]"
+_NC_VARIANT_RE = re.compile(
+    rf"(?:^|{_NC_BOUNDARY})(?:NC|DNP)(?:$|{_NC_BOUNDARY})",
+    re.I,
+)
+_DNP_ONLY_RE = re.compile(
+    rf"(?:^|{_NC_BOUNDARY})DNP(?:$|{_NC_BOUNDARY})",
+    re.I,
+)
+_NC_SWITCH_EXCLUSION_RE = re.compile(
+    rf"(?:(?:^|{_NC_BOUNDARY})(?:SPST|SPDT|DPST|DPDT|NO|COM)(?:$|{_NC_BOUNDARY})"
+    r"|\bNC\s*(?:CONTACT|SW|SWITCH|RELAY)\b)",
+    re.I,
+)
 
 
 def _is_nc_marked(value):
-    """器件值标 NC 变体（``NC_`` 开头 / ``_NC`` 结尾等独立 NC token，如
-    ``0Ω_NC``、``NC_0R``、``0Ω_NC_2``）→ 视为不上件。兜底：正常工程用实例
+    """器件值标 NC/DNP 变体（如 ``0Ω_NC``、``NC_0R``、``10k(NC)``、``10k（NC）``、
+    ``10k.NC``、``10k_DNP``、``0R/DNP``、``DNP``）→ 视为不上件。兜底：正常工程用实例
     属性 Add into BOM=no 表达不上件；若只改了 Value 而漏设 DNP 标志，这里
-    识别并在 parse_sheet 告警，避免 0Ω 跳线被误当物理直连合并两侧网络。
-    token 需分隔符界定，避免误伤 ``NCU1``/``RNC`` 等型号串。"""
-    return bool(_NC_VARIANT_RE.search(str(value or "")))
+    识别并在 parse_sheet / bom 告警，避免 0Ω 跳线被误当物理直连合并两侧网络。
+    token 需分隔符界定，避免误伤 ``NCU1``/``RNC``/``DNPU`` 等型号串，并排除
+    开关/继电器常闭触点标注（如 ``SPST-NC``、``NO/NC``、``NC contact``）。"""
+    s = str(value or "")
+    if not _NC_VARIANT_RE.search(s):
+        return False
+    if not _DNP_ONLY_RE.search(s) and _NC_SWITCH_EXCLUSION_RE.search(s):
+        return False
+    return True
 
 
 def _is_unpopulated(c):
@@ -3547,14 +3655,30 @@ def cmd_boards(db, args):
 def cmd_components(db, args):
     sn = db.schem_map()
     dev = db.device_map()
-    rows = []
+    board_arg = getattr(args, "board", None)
+    parsed = []
+    sheet_meta = []
     for uuid, st, sch, dt in db.sheets():
         if dt != 1:
             continue
-        if args.sheet and st != args.sheet and not st.endswith("::" + args.sheet):
-            continue
         sheet = parse_sheet(db, uuid)
         if sheet is None:
+            continue
+        _bk = _board_of(db, sch)
+        bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
+        parsed.append((uuid, st, sch, bkey, sheet))
+        sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
+    matched_bkeys = None
+    if board_arg:
+        matched_bkeys, avail = _trace_match_board_bkeys(db, board_arg, sheet_meta)
+        if not matched_bkeys:
+            out(f"--board 未找到板 {board_arg!r}（本工程可用板: {', '.join(avail)}）")
+            sys.exit(2)
+    rows = []
+    for uuid, st, sch, bkey, sheet in parsed:
+        if matched_bkeys is not None and bkey not in matched_bkeys:
+            continue
+        if args.sheet and st != args.sheet and not st.endswith("::" + args.sheet):
             continue
         d, n = sn.get(sch, ("?", "?"))
         if not args.json:
@@ -5086,7 +5210,17 @@ def cmd_pins(db, args):
         out(f"未找到页: {args.sheet}")
         sys.exit(2)
     comp_pins, wires, pt_wires, endp = pinc
-    dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
+    pin_dom = {}
+    dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
+                                 domain_out=pin_dom)
+    unnamed_dom_members = {}
+    for (d_des, d_pin), d_net in dom.items():
+        if not d_net:
+            did = pin_dom.get((d_des, d_pin))
+            if did:
+                unnamed_dom_members.setdefault(did, []).append(f"{d_des}.{d_pin}")
+    for did in unnamed_dom_members:
+        unnamed_dom_members[did] = sorted(set(unnamed_dom_members[did]))
     # 默认全局（跨页）别名，与 netfind/pinmap/netlist 一致；--no-global 退回按页
     if getattr(args, "no_global", False):
         root_of, groups, pages_by_root, counts = {}, {}, {}, {}
@@ -5111,16 +5245,25 @@ def cmd_pins(db, args):
         else:
             names, pages = local, []
         primary = pick_primary_name(names, counts) if names else ""
+        peers = []
+        if not names:
+            did = pin_dom.get((des, pin))
+            if did:
+                self_tag = f"{des}.{pin}"
+                peers = [m for m in unnamed_dom_members.get(did, []) if m != self_tag]
         row = {"designator": des, "pin": pin,
                "net": primary or "", "nets": names}
         if len(names) > 1:
             row["aliases"] = names
         if pages:
             row["net_sheets"] = pages
+        if peers:
+            row["wire_peers"] = peers
         rows.append(row)
         if not args.json:
             label = net_names_label(names) if names else ""
-            out(f"{des:10s} {pin:12s} {label or '(未命名)'}")
+            peer_hint = f"  [同线: {', '.join(peers)}]" if peers else ""
+            out(f"{des:10s} {pin:12s} {label or '(未命名)'}{peer_hint}")
     # NO_CONNECT 引脚：不参与连通域，单独列出（标记 X，net 恒为空）
     for (des, cid), plist in sorted(comp_pins.items()):
         for p in plist:
@@ -5358,7 +5501,7 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     dev = db.device_map()
     real_only = bool(getattr(args, "real_only", False))
     board_arg = getattr(args, "board", None)
-    page_doms = []   # [(bkey, title, dom, real_des_set)]
+    page_doms = []   # [(bkey, uuid, title, dom, pin_dom, real_des_set)]
     sheet_meta = []  # [(sch, bkey, board_attr)]
     des_locs = {}    # designator -> [(title, sch, bkey)]
     for uuid, title, sch, dt in db.sheets():
@@ -5372,12 +5515,14 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
         if pinc is None:
             continue
         comp_pins, wires, pt_wires, endp = pinc
-        dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
+        pin_dom = {}
+        dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
+                                     domain_out=pin_dom)
         _bk = _board_of(db, sch)
         bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
         real_des = {c["designator"].upper()
                     for c in sheet["components"] if c.get("designator")}
-        page_doms.append((bkey, title, dom, real_des))
+        page_doms.append((bkey, uuid, title, dom, pin_dom, real_des))
         sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
         for c in sheet["components"]:
             if c.get("designator"):
@@ -5394,7 +5539,7 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
                     locs.append(loc)
     # 按板独立建别名闭包，所有网络键均带 (bkey, root) 命名空间，杜绝跨板串网
     by_board = {}
-    for bkey, title, dom, _rdes in page_doms:
+    for bkey, _u, title, dom, _pdom, _rdes in page_doms:
         by_board.setdefault(bkey, []).append((title, dom))
     root_of = {}     # (bkey, tok) -> (bkey, root)
     groups = {}      # (bkey, root) -> [names]
@@ -5413,19 +5558,32 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
     # 显式声明的板间连接器桥（--link "板A:H2<->板B:H3"）：跨板默认不连通
     _trace_apply_board_bridges(db, root_of, groups, board_bridges or [])
     net_index = {}   # net_key -> {(bkey, title): set(des_upper)}
-    for bkey, title, dom, real_des in page_doms:
+    for bkey, uuid, title, dom, pin_dom, real_des in page_doms:
+        local_doms = {}  # local_key -> set(des_upper)
         for (des, pin), net in dom.items():
-            if not net:
-                continue
             du = des.upper()
             # --real-only 过滤内部合成节点（PORT*/SHORT*），保留真实器件与 CBB 子器件；
             # 连通域与别名闭包已在完整图上算完，此处仅裁剪 BFS/输出节点。
             if real_only and "." not in du and du not in real_des and du.startswith(("PORT", "SHORT")):
                 continue
+            if not net:
+                did = pin_dom.get((des, pin))
+                if did:
+                    lkey = (bkey, f"__LOCAL__:{uuid}:{did}")
+                    local_doms.setdefault(lkey, set()).add(du)
+                continue
             for tok in net_tokens(net):
                 r = root_of.get((bkey, tok), (bkey, tok))
                 net_index.setdefault(r, {}).setdefault(
                     (bkey, title), set()).add(du)
+        # 未命名本地连线（同页连通域含 >=2 个不同器件）：纳入 BFS，避免无网络标局部连线断链
+        for _li, (lkey, dset) in enumerate(sorted(local_doms.items()), 1):
+            if len(dset) >= 2:
+                net_index.setdefault(lkey, {})[(bkey, title)] = dset
+                groups.setdefault(lkey, [f"(未命名#{_li}@{title})"])
+
+    def _is_local_wire_key(nm):
+        return isinstance(nm, tuple) and len(nm) >= 2 and str(nm[1]).startswith("__LOCAL__:")
 
     matched_bkeys = None
     if board_arg:
@@ -5466,8 +5624,9 @@ def _trace_one(db, args, eprj_idx=0, link_map=None, board_bridges=None):
         for nm in sorted(cur_nets):
             if nm in visited_net:
                 continue
-            if args.no_power and any(is_power_net(t)
-                                     for t in groups.get(nm, [nm[1]])):
+            if (args.no_power and not _is_local_wire_key(nm)
+                    and any(is_power_net(t)
+                            for t in groups.get(nm, [nm[1]]))):
                 continue
             visited_net.add(nm)
             for (nb, _sheet_title), des_set in net_index[nm].items():
@@ -5538,12 +5697,14 @@ def _trace_multi(dbs, args):
             if pinc is None:
                 continue
             comp_pins, wires, pt_wires, endp = pinc
-            dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
+            pin_dom = {}
+            dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp,
+                                         domain_out=pin_dom)
             _bk = _board_of(db, sch)
             bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
             real_des = {c["designator"].upper()
                         for c in sheet["components"] if c.get("designator")}
-            page_doms.append((bkey, title, dom, real_des))
+            page_doms.append((bkey, uuid, title, dom, pin_dom, real_des))
             sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
             for c in sheet["components"]:
                 if c.get("designator"):
@@ -5556,7 +5717,7 @@ def _trace_multi(dbs, args):
                     if loc not in locs:
                         locs.append(loc)
         by_board = {}
-        for bkey, title, dom, _rdes in page_doms:
+        for bkey, _u, title, dom, _pdom, _rdes in page_doms:
             by_board.setdefault(bkey, []).append((title, dom))
         root_of, groups, counts = {}, {}, {}
         for bkey, bp in by_board.items():
@@ -5571,17 +5732,26 @@ def _trace_multi(dbs, args):
                     for tok in net_tokens(net):
                         counts[tok] = counts.get(tok, 0) + 1
         net_index = {}
-        for bkey, title, dom, real_des in page_doms:
+        for bkey, uuid, title, dom, pin_dom, real_des in page_doms:
+            local_doms = {}
             for (des, pin), net in dom.items():
-                if not net:
-                    continue
                 du = des.upper()
                 if real_only and "." not in du and du not in real_des and du.startswith(("PORT", "SHORT")):
+                    continue
+                if not net:
+                    did = pin_dom.get((des, pin))
+                    if did:
+                        lkey = (bkey, f"__LOCAL__:{uuid}:{did}")
+                        local_doms.setdefault(lkey, set()).add(du)
                     continue
                 for tok in net_tokens(net):
                     r = root_of.get((bkey, tok), (bkey, tok))
                     net_index.setdefault(r, {}).setdefault(
                         (bkey, title), set()).add(du)
+            for _li, (lkey, dset) in enumerate(sorted(local_doms.items()), 1):
+                if len(dset) >= 2:
+                    net_index.setdefault(lkey, {})[(bkey, title)] = dset
+                    groups.setdefault(lkey, [f"(未命名#{_li}@{title})"])
         mb, avail = _trace_match_board_bkeys(db, board_arg, sheet_meta)
         per.append({"net_index": net_index, "des_locs": des_locs,
                     "sn": db.schem_map(), "groups": groups,
@@ -5703,6 +5873,9 @@ def _trace_multi(dbs, args):
     hops = {n: 0 for n in start_nodes}
     edges = []   # (net, from, to)
 
+    def _is_local_wire_key(nm):
+        return isinstance(nm, tuple) and len(nm) >= 2 and str(nm[1]).startswith("__LOCAL__:")
+
     while frontier:
         (di, cur_b, cur), hop = frontier.pop(0)
         if hop >= args.depth:
@@ -5719,9 +5892,9 @@ def _trace_multi(dbs, args):
             nk = (di, nm)
             if nk in visited_net:
                 continue
-            if args.no_power and any(
-                    is_power_net(t)
-                    for t in p["groups"].get(nm, [nm[1]])):
+            if (args.no_power and not _is_local_wire_key(nm)
+                    and any(is_power_net(t)
+                            for t in p["groups"].get(nm, [nm[1]]))):
                 continue
             visited_net.add(nk)
             for (nb, _sheet_title), des_set in p["net_index"][nm].items():
@@ -5755,6 +5928,8 @@ def _trace_multi(dbs, args):
                 if bkey != cur_b:
                     continue
                 for nm, e in per[src_i]["net_index"].items():
+                    if _is_local_wire_key(nm):
+                        continue
                     if (bkey, sheet_title) in e and src_des in e[(bkey, sheet_title)]:
                         b_net.add(nm)
             dst_locs = [
@@ -5764,9 +5939,11 @@ def _trace_multi(dbs, args):
             for nm in b_net:
                 src_names = set(per[src_i]["groups"].get(nm, [nm[1]]))
                 # 连接器桥只导通同名网络（引脚对齐：TEMP_IN_SCLK<->TEMP_IN_SCLK）；
-                # 有别名时按"组内名字有交集"判断。
+                # 有别名时按"组内名字有交集"判断。未命名本地线不跨工程桥接。
                 for sheet_title, _sch, bkey2 in dst_locs:
                     for nm2, e in per[dst_i]["net_index"].items():
+                        if _is_local_wire_key(nm2):
+                            continue
                         if not (set(per[dst_i]["groups"].get(nm2, [nm2[1]]))
                                 & src_names):
                             continue
@@ -5989,8 +6166,8 @@ def cmd_netfind(db_or_dbs, args):
     """全局同网络查询（引脚级）：支持单个或批量网络名 -> 所有页的 (器件, 引脚)。
     与立创EDA"网络高亮"等效——遍历全工程连通域解析（批量时仅建一次全工程
     索引），输出该网络的全部连接点。
-    同一物理网络可能有多个名字（导线 NET / 端口 Name 别名）：按别名组匹配，
-    查任一名字都返回整组连接点，并在标题/JSON 标注同组名字。
+    同一物理网络可能有多个名字（导线 NET / 端口 Name 别名）：按板隔离别名组，
+    多板同时命中时分板输出各自独立的别名头（绝不跨板混拼别名）；支持 --board 过滤。
     支持多工程（--eprj 多次）：每个工程独立查询，输出标注工程来源，不跨工程合并。
     --json 输出结构化（单网络保持原列表结构；多网络返回 {results, not_found}）。"""
     dbs = db_or_dbs if isinstance(db_or_dbs, list) else [db_or_dbs]
@@ -5999,51 +6176,67 @@ def cmd_netfind(db_or_dbs, args):
         args.net if isinstance(args.net, list) else [args.net]
     ))
     batch = len(net_queries) > 1
+    board_arg = getattr(args, "board", None)
 
     # 每工程只扫描一次全工程连通域，供全部查询网络复用
-    per_db = [_netfind_many(db, net_queries) for db in dbs]
+    per_db = []
+    any_board_matched = False
+    avail_all = []
+    for db in dbs:
+        m, matched_ok, avail = _netfind_many_scoped(db, net_queries, board_arg=board_arg)
+        per_db.append(m)
+        if matched_ok:
+            any_board_matched = True
+        avail_all.extend(avail)
+    if board_arg and not any_board_matched:
+        avail_uniq = sorted(set(avail_all))
+        out(f"--board 未找到板 {board_arg!r}（可用板: {', '.join(avail_uniq)}）")
+        sys.exit(2)
 
-    def _print_rows(di, names, rows):
+    def _print_rows(di, board_groups):
         tag = f"工程{di} " if multi else ""
-        out(f"== {tag}网络 {net_names_label(names)} ({len(rows)} 个连接点" +
-            (", 多工程" if multi else "") + ") ==")
-        cur = None
-        for r in rows:
-            key = (r.get("eprj"), r["sheet"], r["schematic"])
-            if key != cur:
-                cur = key
-                tag2 = f"工程{r['eprj']} " if r.get("eprj") else ""
-                out(f"  [{tag2}{r['sheet']} (sch={r['schematic']})]")
-            _o = r.get("other_side")
-            _hint = ""
-            if _o:
-                _on = _o.get("net") or "(未命名)"
-                _wp = _o.get("wire_peers") or []
-                _hint = f"  [两脚件·另一脚 {_o['pin']}={_on}"
-                if _wp:
-                    _hint += f" 同线: {', '.join(_wp)}"
-                _hint += "]"
-            out(f"    {r['designator']}.{r['pin']}{_hint}")
+        multi_boards = len(board_groups) > 1
+        for b_label, names, rows in board_groups:
+            btag = f"[{b_label}] " if multi_boards else ""
+            out(f"== {tag}{btag}网络 {net_names_label(names)} ({len(rows)} 个连接点" +
+                (", 多工程" if multi else "") + ") ==")
+            cur = None
+            for r in rows:
+                key = (r.get("eprj"), r["sheet"], r["schematic"])
+                if key != cur:
+                    cur = key
+                    tag2 = f"工程{r['eprj']} " if r.get("eprj") else ""
+                    out(f"  [{tag2}{r['sheet']} (sch={r['schematic']})]")
+                _o = r.get("other_side")
+                _hint = ""
+                if _o:
+                    _on = _o.get("net") or "(未命名)"
+                    _wp = _o.get("wire_peers") or []
+                    _hint = f"  [两脚件·另一脚 {_o['pin']}={_on}"
+                    if _wp:
+                        _hint += f" 同线: {', '.join(_wp)}"
+                    _hint += "]"
+                out(f"    {r['designator']}.{r['pin']}{_hint}")
 
     if not batch:
         q = net_queries[0]
         results = []
         for di, m in enumerate(per_db):
-            rows, names = m[q]
+            rows, bgroups = m[q]
             if multi:
                 for r in rows:
                     r["eprj"] = di
-            results.append((di, names, rows))
-        rows_all = [r for _di, _n, rs in results for r in rs]
+            results.append((di, bgroups, rows))
+        rows_all = [r for _di, _bg, rs in results for r in rs]
         if not rows_all:
             out(f"未找到网络: {q}")
             sys.exit(2)
         if args.json:
             outj(_multi_json(dbs, rows_all) if multi else rows_all)
             return
-        for di, names, rows in results:
+        for di, bgroups, rows in results:
             if rows:
-                _print_rows(di, names, rows)
+                _print_rows(di, bgroups)
         return
 
     # 批量模式：合并多工程结果，保留 not_found 列表；仅全部未命中才返回 2
@@ -6053,12 +6246,12 @@ def cmd_netfind(db_or_dbs, args):
     for q in net_queries:
         q_results = []
         for di, m in enumerate(per_db):
-            rows, names = m[q]
+            rows, bgroups = m[q]
             if multi:
                 for r in rows:
                     r["eprj"] = di
-            q_results.append((di, names, rows))
-        q_rows = [r for _di, _n, rs in q_results for r in rs]
+            q_results.append((di, bgroups, rows))
+        q_rows = [r for _di, _bg, rs in q_results for r in rs]
         by_q[q] = (q_results, q_rows)
         if q_rows:
             any_hit = True
@@ -6081,44 +6274,59 @@ def cmd_netfind(db_or_dbs, args):
         if not q_rows:
             out(f"未找到网络: {q}")
             continue
-        for di, names, rows in q_results:
+        for di, bgroups, rows in q_results:
             if rows:
-                _print_rows(di, names, rows)
+                _print_rows(di, bgroups)
 
 
-def _netfind_many(db, net_names):
-    """单工程批量网络查询（按板隔离别名闭包）。一次扫描全工程连通域，
-    每块板独立建别名闭包，返回 ``{net_name: (rows, alias_names)}``。"""
+def _netfind_many_scoped(db, net_names, board_arg=None):
+    """单工程批量网络查询（按板隔离别名闭包，可选 --board 过滤）。
+    返回 ``(out_map, board_matched, avail_boards)``，其中
+    ``out_map[net_name] = (all_rows, [(board_label, names, board_rows), ...])``。"""
     sn = db.schem_map()
-    pages = []          # [(sch_key, title, d, dom, comp_pins, wires, pt_wires)]
-    by_board = {}       # sch_key -> [page_idx, ...]
+    pages = []          # [(bkey, sch_key, title, d, dom, comp_pins, wires, pt_wires)]
+    sheet_meta = []     # [(sch, bkey, board_attr)]
     for uuid, title, sch, dt in db.sheets():
         if dt != 1:
             continue
         sheet = parse_sheet(db, uuid)
         if sheet is None:
             continue
+        _bk = _board_of(db, sch)
+        bkey = f"?page:{uuid}" if (not sch or sch == "?" or _bk == "?") else _bk
+        sheet_meta.append((sch, bkey, sheet["attrs"].get("@Board Name", "")))
         pinc = _collect_pinmap_data(db, sheet, uuid)
         if pinc is None:
             continue
         comp_pins, wires, pt_wires, endp = pinc
         dom = resolve_nets_by_domain(db, sheet, comp_pins, wires, pt_wires, endp)
         d, _n = sn.get(sch, (sch or "?", sch or "?"))
-        idx = len(pages)
-        pages.append((sch, title, d, dom, comp_pins, wires, pt_wires))
+        pages.append((bkey, sch, title, d, dom, comp_pins, wires, pt_wires))
+
+    matched_bkeys, avail = _trace_match_board_bkeys(db, board_arg, sheet_meta)
+    if board_arg and not matched_bkeys:
+        return {q: ([], []) for q in net_names}, False, avail
+
+    by_board = {}       # sch_key -> [page_idx, ...]
+    board_labels = {}   # sch_key -> display label
+    for idx, (bkey, sch, _t, d, _dom, _cp, _ws, _pw) in enumerate(pages):
+        if matched_bkeys is not None and bkey not in matched_bkeys:
+            continue
         by_board.setdefault(sch, []).append(idx)
+        if sch not in board_labels:
+            board_labels[sch] = d
 
     # 每块板独立构建别名闭包（跨板绝不传递合并）
     board_alias = {}    # sch_key -> (root_of, groups, upper_root)
     for sch, idxs in by_board.items():
         b_root, b_groups = build_alias_groups(
-            v for i in idxs for v in pages[i][3].values())
+            v for i in idxs for v in pages[i][4].values())
         b_upper = {name.upper(): root for name, root in b_root.items()}
         board_alias[sch] = (b_root, b_groups, b_upper)
 
     # 预建每页位号引脚表（多网络查询共享）
     page_pmaps = []
-    for _sch, title, d, dom, cp, ws, pw in pages:
+    for _bk, _sch, title, d, dom, cp, ws, pw in pages:
         pmap = {}
         for (des, _cid), plist in cp.items():
             pmap.setdefault(des, []).extend(
@@ -6130,17 +6338,17 @@ def _netfind_many(db, net_names):
     out_map = {}
     for net_name in net_names:
         q_up = net_name.upper()
-        rows = []
-        all_names = set()
+        all_rows = []
+        board_groups = []
         for sch, idxs in by_board.items():
             root_of, groups, upper_root = board_alias[sch]
             hit_root = upper_root.get(q_up)
             if hit_root is None:
                 continue
             names = groups.get(hit_root, [])
-            all_names.update(names)
+            b_rows = []
             for idx in idxs:
-                _s, title, d, dom, cp, ws, pw = pages[idx]
+                _bk, _s, title, d, dom, cp, ws, pw = pages[idx]
                 matched = []
                 for (des, pin), net in dom.items():
                     if not net:
@@ -6176,9 +6384,21 @@ def _netfind_many(db, net_names):
                                 if peers:
                                     o["wire_peers"] = peers
                                 r["other_side"] = o
-                    rows.append(r)
-        out_map[net_name] = (rows, sorted(all_names))
-    return out_map
+                    b_rows.append(r)
+            if b_rows:
+                all_rows.extend(b_rows)
+                board_groups.append((board_labels.get(sch, str(sch)), sorted(names), b_rows))
+        out_map[net_name] = (all_rows, board_groups)
+    return out_map, True, avail
+
+
+def _netfind_many(db, net_names):
+    """兼容接口：返回 ``{net_name: (rows, alias_names)}``。"""
+    m, _ok, _avail = _netfind_many_scoped(db, net_names, board_arg=None)
+    return {
+        q: (rows, sorted({n for _bl, ns, _br in bg for n in ns}))
+        for q, (rows, bg) in m.items()
+    }
 
 
 def _netfind_one(db, net_name):
@@ -6489,6 +6709,10 @@ def cmd_bom(db, args):
                 if _is_cbb_template_sheet(uuid):
                     excluded_tmpls.add(uuid)
 
+    bom = {}
+    conflicts = []
+    seen_conflicts = set()
+
     def _add_bom_comp(c, des, title, board, ov=None):
         ov = ov or {}
         c_attrs = c.get("attrs") or {}
@@ -6503,28 +6727,86 @@ def cmd_bom(db, args):
             or da.get("Add into BOM")
             or ""
         ).strip()
+        eff_add_pcb = (
+            ov.get("Convert to PCB")
+            or c_attrs.get("Convert to PCB")
+            or da.get("Convert to PCB")
+            or ""
+        ).strip()
         # 官方 BOM 规则以 Add into BOM 为准（例如 Add into BOM=yes 但 Convert to PCB=no
         # 的结构件/线束，或 Value 标 NC 但仍设 Add into BOM=yes 的器件，官方 BOM 均保留）；
         # 若 INSTANCE_ATTR 显式标 dnp=True，或 Add into BOM 缺失时回退 c["dnp"]。
         eff_dnp = bool(ov.get("dnp")) or (
             (eff_add_bom.lower() == "no") if eff_add_bom else bool(c.get("dnp"))
         )
+        eff_val_raw = (
+            ov.get("Value")
+            or c_attrs.get("Value")
+            or da.get("Value")
+            or ""
+        ).strip()
+        nc_probe = eff_val_raw if eff_val_raw else (c.get("title") or "")
+        eff_nc = _is_nc_marked(nc_probe)
+        excluded_by_nc = False
+        if eff_nc and not eff_dnp and (not eff_add_bom or eff_add_bom.lower() == "yes"):
+            ck = ("nc_in_bom", des, title)
+            if ck not in seen_conflicts:
+                seen_conflicts.add(ck)
+                excluded_by_nc = bool(getattr(args, "exclude_nc", False))
+                conflicts.append({
+                    "kind": "nc_in_bom",
+                    "designator": des,
+                    "sheet": title,
+                    "board": board,
+                    "value": nc_probe,
+                    "add_bom": eff_add_bom or "(default)",
+                    "excluded": excluded_by_nc,
+                    "message": (
+                        f"{des} ({title}): 值含 NC/DNP 标记 ({nc_probe!r}) "
+                        f"但 Add into BOM={eff_add_bom or '未设为no'}"
+                        + (" [已按 --exclude-nc 剔除]" if excluded_by_nc else " [仍计入BOM，请核对]")
+                    ),
+                })
+        elif eff_add_bom.lower() == "no" and eff_add_pcb.lower() == "yes" and not eff_nc:
+            ck = ("bom_no_pcb_yes", des, title)
+            if ck not in seen_conflicts:
+                seen_conflicts.add(ck)
+                conflicts.append({
+                    "kind": "bom_no_pcb_yes",
+                    "designator": des,
+                    "sheet": title,
+                    "board": board,
+                    "value": nc_probe,
+                    "add_bom": eff_add_bom,
+                    "excluded": False,
+                    "message": (
+                        f"{des} ({title}): Add into BOM=no 但 Convert to PCB=yes "
+                        f"且未标 NC/DNP ({nc_probe!r})，请确认是否刻意留焊盘不贴"
+                    ),
+                })
         if args.bom_only:
             if (eff_add_bom and eff_add_bom.lower() != "yes") or eff_dnp:
                 return
-        # 有 INSTANCE_ATTR Value 覆盖，或无 Device uuid 的通用符号（按实例 Value 分行）
+        if getattr(args, "exclude_nc", False) and eff_nc:
+            return
+        # 有 INSTANCE_ATTR 覆盖，或无 Device uuid 的通用符号（按 Value+封装+料号联合分行，
+        # 避免同阻值不同封装如 10k 0402 与 10k 0603 错并成一行）
         ov_val = (ov.get("Value") or ("" if eff_du else c_attrs.get("Value") or "")).strip()
-        ov_mpn = (ov.get("Manufacturer Part") or "").strip()
-        ov_sup = (ov.get("Supplier Part") or "").strip()
-        gkey = (base_key, ov_val, ov_mpn, ov_sup, eff_add_bom.lower())
+        ov_fp = (ov.get("Footprint") or ("" if eff_du else c_attrs.get("Footprint") or "")).strip()
+        ov_mpn = (ov.get("Manufacturer Part") or ("" if eff_du else c_attrs.get("Manufacturer Part") or "")).strip()
+        ov_sup = (ov.get("Supplier Part") or ("" if eff_du else c_attrs.get("Supplier Part") or "")).strip()
+        gkey = (base_key, ov_val, ov_fp, ov_mpn, ov_sup, eff_add_bom.lower())
         e = bom.setdefault(gkey, {"title": "", "device": "", "desc": "",
                                   "desigs": set(), "sheets": set(),
                                   "boards": set(), "value": {},
-                                  "supplier": "", "add_bom": ""})
+                                  "supplier": "", "add_bom": "",
+                                  "nc_desigs": set()})
         e["desigs"].add(des)
         e["sheets"].add(title)
         if board:
             e["boards"].add(board)
+        if eff_nc and not eff_dnp:
+            e["nc_desigs"].add(des)
         if base_key in dev:
             t, d, ds = dev[base_key]
             e["title"] = t
@@ -6600,7 +6882,7 @@ def cmd_bom(db, args):
         if args.bom_only and e["add_bom"] and e["add_bom"].lower() != "yes":
             continue
         desigs = ",".join(sorted(e["desigs"], key=natkey))
-        rows.append({
+        row = {
             "designators": desigs,
             "device": e["device"],
             "description": e["desc"],
@@ -6609,10 +6891,29 @@ def cmd_bom(db, args):
             "add_bom": e["add_bom"],
             "boards": sorted(e["boards"]),
             "sheets": sorted(e["sheets"]),
-        })
+        }
+        if e["nc_desigs"]:
+            row["nc_designators"] = sorted(e["nc_desigs"], key=natkey)
+        rows.append(row)
         if not args.json:
             sup = f" [{e['supplier']}]" if e["supplier"] else ""
-            out(f"{desigs:44s} {e['device']:24s} {e['desc'][:60]}  [{','.join(sorted(e['sheets']))}]{sup}")
+            nctag = f" [!]NC/DNP冲突:{','.join(sorted(e['nc_desigs'], key=natkey))}" if e["nc_desigs"] else ""
+            out(f"{desigs:44s} {e['device']:24s} {e['desc'][:60]}  [{','.join(sorted(e['sheets']))}]{sup}{nctag}")
+    if conflicts:
+        conflicts.sort(key=lambda x: (0 if x["kind"] == "nc_in_bom" else 1, natkey(x["designator"])))
+        if args.json:
+            nc_cnt = sum(1 for x in conflicts if x["kind"] == "nc_in_bom")
+            other_cnt = len(conflicts) - nc_cnt
+            nc_label = "NC/DNP已剔除" if getattr(args, "exclude_nc", False) else "NC/DNP仍在BOM"
+            print(
+                f"[lceda_reader] BOM 属性冲突提示: {nc_label} {nc_cnt} 处，"
+                f"BOM=no且PCB=yes {other_cnt} 处（详见文本模式）",
+                file=sys.stderr,
+            )
+        else:
+            out(f"\n== 属性冲突提示 ({len(conflicts)} 处，请主动核对) ==")
+            for cf in conflicts:
+                out(f"  [{cf['kind']}] {cf['message']}")
     if args.json:
         outj(rows)
 
@@ -7905,12 +8206,14 @@ def cmd_raw(db, args):
 
 
 def main():
-    # Windows 下固定 stdout 编码为 UTF-8（配合 PYTHONIOENCODING 或重定向到文件时中文不乱码）
-    if sys.platform == "win32":
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    # Windows 下默认统一 stdout/stderr 编码为 UTF-8（避免 stderr GBK 警告与 stdout UTF-8
+    # 混流导致 PowerShell 捕获按 GBK 解码乱码）；若调用方显式设置 PYTHONIOENCODING 则尊重。
+    if sys.platform == "win32" and not os.environ.get("PYTHONIOENCODING"):
+        for _stream in (sys.stdout, sys.stderr):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="立创EDA专业版 .eprj2 / 在线工程 原理图读取工具")
     ap.add_argument("--eprj", action="append", default=None,
                     help="工程文件路径（.eprj2 SQLite 或 .epro ZIP），可多次(单工程或关联多工程)")
@@ -7941,6 +8244,8 @@ def main():
 
     p = sub.add_parser("components", help="列出页内元件(设计符/型号/值)")
     p.add_argument("sheet", nargs="?", default=None)
+    p.add_argument("--board", default=None,
+                   help="按板过滤(优先匹配 schematic 名，未命中时回退 @Board Name)")
     p.set_defaults(fn=cmd_components)
 
     p = sub.add_parser("texts", help="页内文本注释(设计意图/调试备注)")
@@ -7978,6 +8283,8 @@ def main():
 
     p = sub.add_parser("netfind", help="全局同网络查询(引脚级)：网络名->所有页连接点(支持批量)")
     p.add_argument("net", nargs="+", help="一个或多个网络名")
+    p.add_argument("--board", default=None,
+                   help="按板过滤(优先匹配 schematic 名，未命中时回退 @Board Name)")
     p.set_defaults(fn=cmd_netfind)
 
     p = sub.add_parser("trace", help="链路追踪：从设计符沿网络BFS展开相连元件")
@@ -8015,6 +8322,8 @@ def main():
                    help="按板过滤(优先匹配 schematic 名，未命中时回退 @Board Name)")
     p.add_argument("--bom-only", action="store_true",
                    help="仅保留 Add into BOM=yes 的器件")
+    p.add_argument("--exclude-nc", action="store_true",
+                   help="按严格 NC/DNP 语义进一步剔除未贴装器件（并报告冲突位号）")
     p.set_defaults(fn=cmd_bom)
 
     sub.add_parser("datasheets", help="从 attributes 表导出 Datasheet URL 清单"
